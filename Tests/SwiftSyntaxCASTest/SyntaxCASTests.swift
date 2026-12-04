@@ -15,7 +15,7 @@ import CASKit
 import Foundation
 import SwiftParser
 @_spi(RawSyntax) import SwiftSyntax
-import SwiftSyntaxCAS
+@_spi(Testing) import SwiftSyntaxCAS
 import XCTest
 
 final class RenameFirstIdentifier: SyntaxRewriter {
@@ -219,6 +219,28 @@ final class SyntaxCASTests: XCTestCase {
     let member = tree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
     XCTAssertEqual(try other.interfaceID(of: member), original.member)
   }
+
+  func testKindTables() throws {
+    XCTAssertEqual(SyntaxCAS.kindTableProblems(), [])
+    // Kinds are stored as stable numbers, so the schema doesn't list them,
+    // and IDs don't change with versions of SwiftSyntax that add kinds.
+    let store = CASStore.inMemory()
+    let id = try SyntaxCAS(store: store).store(Parser.parse(source: "let x = 1\n"))
+    let object = try XCTUnwrap(try store.load(XCTUnwrap(store.ref(for: id))))
+    let schema = try XCTUnwrap(try store.load(object.ref(at: 0)))
+    let text = String(decoding: schema.data, as: UTF8.self)
+    XCTAssertTrue(text.hasPrefix("swiftsyntax.cas.v3\n"))
+    XCTAssertFalse(text.contains("functionDecl"))
+  }
+
+  /// IDs are part of the format: this one must only change with a new format
+  /// version (`swiftsyntax.cas.vN` in the schema), never by accident.
+  func testGoldenID() throws {
+    let id = try SyntaxCAS(store: .inMemory()).store(Parser.parse(source: "func f(x: Int) -> Int { x + 1 }\n"))
+    XCTAssertEqual(id.description, Self.goldenID)
+  }
+
+  static let goldenID = "llvmcas://d5e675b0860d2ab37670ee97bb5556af71ddc83bf19388418c558409e38c2b14"
 
   func testPersistence() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SyntaxCASTests-\(UUID())")
