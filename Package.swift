@@ -263,7 +263,7 @@ let package = Package(
         "SwiftSyntax",
         .product(name: "CASKit", package: "swift-cas-kit", condition: .when(traits: ["CAS"])),
       ],
-      exclude: ["generate-kind-tables.py"]
+      exclude: ["generate-kind-tables.py", "KindNumbers.txt"]
     ),
 
     .testTarget(

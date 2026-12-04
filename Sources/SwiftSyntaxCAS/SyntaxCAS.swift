@@ -284,7 +284,7 @@ public final class SyntaxCAS {
       guard let source else { return nil }
       let text = UnsafeRawBufferPointer(rebasing: source.bytes[offset..<(offset + Int(raw.byteLength))])
       var key = cas.textKeyPrefix
-      appendVarint(SyntaxCAS.index(of: raw.kind), &key)
+      appendVarint(syntaxKindNumbers[SyntaxCAS.index(of: raw.kind)], &key)
       key.append(previousTokenKind)
       key += BLAKE3.hash(text)
       return CASID(schema: .builtin, bytes: BLAKE3.hash(key))
@@ -315,12 +315,12 @@ public final class SyntaxCAS {
         if !leading.isEmpty { tag |= Tag.hasLeadingTrivia }
         if !trailing.isEmpty { tag |= Tag.hasTrailingTrivia }
         data.append(tag)
-        data.append(kind.rawValue)
+        appendVarint(tokenKindNumbers[Int(kind.rawValue)], &data)
         if !isDefaultText { appendText(text, &data) }
         if !leading.isEmpty { appendTrivia(leading, &data) }
         if !trailing.isEmpty { appendTrivia(trailing, &data) }
         if let diagnostic {
-          appendVarint(SyntaxCAS.diagnosticKindIndex[diagnostic.kind]!, &data)
+          appendVarint(tokenDiagnosticKindNumbers[SyntaxCAS.diagnosticKindIndex[diagnostic.kind]!], &data)
           appendVarint(Int(diagnostic.byteOffset), &data)
         }
         offset += Int(raw.byteLength)
@@ -329,7 +329,7 @@ public final class SyntaxCAS {
       }
       let children = raw.layoutView!.children
       data.append(Tag.layout | (checkOverflow && ownsNestingOverflow(raw) ? Tag.overflow : 0))
-      appendVarint(SyntaxCAS.index(of: raw.kind), &data)
+      appendVarint(syntaxKindNumbers[SyntaxCAS.index(of: raw.kind)], &data)
       appendVarint(children.count, &data)
       // A bitmap of the slots that hold a child, then the children.
       let bitmap = data.count
@@ -528,13 +528,13 @@ public final class SyntaxCAS {
         let text = token.rawText
         let isDefaultText = kind.defaultText.map { $0 == text } ?? false
         data.append(Tag.token | (token.presence == .missing ? Tag.missing : 0) | (isDefaultText ? Tag.defaultText : 0))
-        data.append(kind.rawValue)
+        appendVarint(tokenKindNumbers[Int(kind.rawValue)], &data)
         if !isDefaultText { appendText(text, &data) }
         return
       }
       let children = raw.layoutView!.children
       data.append(Tag.layout)
-      appendVarint(SyntaxCAS.index(of: raw.kind), &data)
+      appendVarint(syntaxKindNumbers[SyntaxCAS.index(of: raw.kind)], &data)
       appendVarint(children.count, &data)
       let bitmap = data.count
       data.append(contentsOf: repeatElement(0, count: (children.count + 7) / 8))
@@ -741,8 +741,9 @@ public final class SyntaxCAS {
         return raw
 
       case Tag.token where tag & ~Tag.tokenFlags == Tag.token:
-        guard let kind = RawTokenKind(rawValue: try byte()) else {
-          throw malformed("unknown token kind")
+        let tokenNumber = try varint()
+        guard tokenNumber < tokenKindsByNumber.count, let kind = tokenKindsByNumber[tokenNumber] else {
+          throw malformed("token kind \(tokenNumber) isn't known to this version of SwiftSyntax")
         }
         guard isRoot || !cas.isObjectKind[0] else {
           throw malformed("a token is encoded inline, but the policy stores it as an object")
@@ -768,15 +769,17 @@ public final class SyntaxCAS {
         let trailing = tag & Tag.hasTrailingTrivia != 0 ? try trivia() : []
         var diagnostic: TokenDiagnostic?
         if tag & Tag.hasDiagnostic != 0 {
-          let kindIndex = try varint()
-          guard kindIndex < allTokenDiagnosticKinds.count else {
-            throw malformed("unknown token diagnostic kind")
+          let diagnosticNumber = try varint()
+          guard diagnosticNumber < tokenDiagnosticKindsByNumber.count,
+            let diagnosticKind = tokenDiagnosticKindsByNumber[diagnosticNumber]
+          else {
+            throw malformed("token diagnostic kind \(diagnosticNumber) isn't known to this version of SwiftSyntax")
           }
           let byteOffset = try varint()
           guard byteOffset <= Int(UInt16.max) else {
             throw malformed("token diagnostic offset is out of range")
           }
-          diagnostic = TokenDiagnostic(allTokenDiagnosticKinds[kindIndex], byteOffset: UInt16(byteOffset))
+          diagnostic = TokenDiagnostic(diagnosticKind, byteOffset: UInt16(byteOffset))
         }
         return RawSyntax.makeMaterializedToken(
           kind: kind,
@@ -791,11 +794,13 @@ public final class SyntaxCAS {
         )
 
       case Tag.layout where tag & ~Tag.overflow == Tag.layout:
-        let kindIndex = try varint()
-        guard kindIndex > 0, kindIndex < allSyntaxKinds.count else {
-          throw malformed("unknown syntax kind")
+        let kindNumber = try varint()
+        guard kindNumber < syntaxKindsByNumber.count, let kind = syntaxKindsByNumber[kindNumber], kind != .token else {
+          throw malformed(
+            "syntax kind \(kindNumber) isn't known to this version of SwiftSyntax, or has another layout in it"
+          )
         }
-        let kind = allSyntaxKinds[kindIndex]
+        let kindIndex = SyntaxCAS.index(of: kind)
         guard isRoot || !cas.isObjectKind[kindIndex] else {
           throw malformed("a \(kind) is encoded inline, but the policy stores it as an object")
         }
@@ -863,30 +868,55 @@ public final class SyntaxCAS {
     return ids
   }
 
+  // MARK: Checks
+
+  /// Problems with the kind tables, which `generate-kind-tables.py` builds:
+  /// every kind must have a stable number that maps back to it. Empty if
+  /// there are none.
+  @_spi(Testing)
+  public static func kindTableProblems() -> [String] {
+    var problems: [String] = []
+    for (index, kind) in allSyntaxKinds.enumerated() {
+      let number = syntaxKindNumbers[index]
+      if number >= syntaxKindsByNumber.count || syntaxKindsByNumber[number] != kind {
+        problems.append("syntax kind \(kind) has number \(number), which doesn't map back to it")
+      }
+      if SyntaxCAS.index(of: kind) != index {
+        problems.append("syntax kind \(kind) isn't at its tag in allSyntaxKinds")
+      }
+    }
+    for (index, kind) in allTokenKinds.enumerated() {
+      let number = tokenKindNumbers[index]
+      if Int(kind.rawValue) != index || number >= tokenKindsByNumber.count || tokenKindsByNumber[number] != kind {
+        problems.append("token kind \(kind) has number \(number), which doesn't map back to it")
+      }
+    }
+    for (index, kind) in allTokenDiagnosticKinds.enumerated() {
+      let number = tokenDiagnosticKindNumbers[index]
+      if number >= tokenDiagnosticKindsByNumber.count || tokenDiagnosticKindsByNumber[number] != kind {
+        problems.append("token diagnostic kind \(kind) has number \(number), which doesn't map back to it")
+      }
+    }
+    return problems
+  }
+
   // MARK: Schema
 
   /// The schema object: what the encoding's numbers mean in this version of
   /// SwiftSyntax, and which kinds the policy stores as objects.
+  /// The schema object: the format, and the policy. Kinds are stored as
+  /// stable numbers (KindNumbers.txt), so the schema doesn't depend on the
+  /// version of SwiftSyntax, and neither do the IDs of trees whose kinds it
+  /// didn't change.
   private static func schemaBytes(_ policy: SyntaxCASPolicy) -> [UInt8] {
     let text = """
-      swiftsyntax.cas.v2
-      \(kindTables)
+      swiftsyntax.cas.v3
       object-kinds \(policy.objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
       trivia \(policy.ignoresTrivia ? "ignored" : "included")
 
       """
     return Array(text.utf8)
   }
-
-  /// The kind tables part of every schema, built once.
-  private static let kindTables: String = {
-    let tokenKinds = (0...UInt8.max).compactMap { RawTokenKind(rawValue: $0) }.map { "\($0)" }
-    return """
-      syntax-kinds \(allSyntaxKinds.map { "\($0)" }.joined(separator: ","))
-      token-kinds \(tokenKinds.joined(separator: ","))
-      token-diagnostic-kinds \(allTokenDiagnosticKinds.map { "\($0)" }.joined(separator: ","))
-      """
-  }()
 
   private func schema() throws(CASKitError) -> ObjectRef {
     if let schemaRef {
