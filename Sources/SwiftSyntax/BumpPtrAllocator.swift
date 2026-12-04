@@ -172,7 +172,9 @@ public final class BumpPtrAllocator {
     func test(_ slab: Slab) -> Bool {
       UnsafeRawPointer(slab.baseAddress!) <= address && address < UnsafeRawPointer(slab.baseAddress!) + slab.count
     }
-    return slabs.contains(where: test(_:)) || customSizeSlabs.contains(where: test(_:))
+    // Newest first: an address being checked was usually allocated recently,
+    // as when interning text that was just copied into the arena.
+    return slabs.reversed().contains(where: test(_:)) || customSizeSlabs.reversed().contains(where: test(_:))
   }
 
   /// Estimated total memory size this allocator itself is consuming.
