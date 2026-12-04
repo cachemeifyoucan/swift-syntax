@@ -12,6 +12,7 @@
 
 #if CAS
 import CASKit
+import Synchronization
 @_spi(Compiler) @_spi(ExperimentalLanguageFeatures) @_spi(RawSyntax) import SwiftSyntax
 
 /// Which syntax nodes are stored as CAS objects of their own.
@@ -78,6 +79,11 @@ public final class SyntaxCAS {
     public var storedBytes = 0
     /// Objects decoded.
     public var loadedObjects = 0
+    /// Objects found by their source text, without encoding them.
+    public var reusedObjects = 0
+    /// Objects whose source text was already cached with a different object.
+    /// Nonzero means the text didn't determine the tree; see `store`.
+    public var textKeyConflicts = 0
   }
 
   public private(set) var statistics = Statistics()
@@ -86,6 +92,9 @@ public final class SyntaxCAS {
   /// arenas are alive, which `storedArenas` ensures.
   private var objects: [RawSyntax.ID: ObjectRef] = [:]
   private var storedArenas: [RetainedRawSyntaxArena] = []
+  private var sourceTexts: [SourceText] = []
+  /// The interface ID of each object computed.
+  private var interfaces: [ObjectRef: CASID] = [:]
   /// The node of each object loaded, and the arenas they live in.
   private var nodes: [ObjectRef: RawSyntax] = [:]
   private var loadedArenas: [RawSyntaxArena] = []
@@ -96,12 +105,72 @@ public final class SyntaxCAS {
   private var schemaRef: ObjectRef?
   private var verifiedSchemas: Set<ObjectRef> = []
   private let schemaBytes: [UInt8]
+  /// The start of every text key and interface key, and the first ref of
+  /// every interface: they depend on the format and the policy.
+  private let textKeyPrefix: [UInt8]
+  private let textKeyMinimumLength: Int
+  private let interfaceKeyPrefix: [UInt8]
+  fileprivate let interfaceSchema: CASID
 
-  public init(store: CASStore = .current, policy: SyntaxCASPolicy = .default) {
+  /// Creates a `SyntaxCAS` on `store`.
+  ///
+  /// - Parameter parserContext: Identifies the parser configuration the trees
+  ///   are parsed with, such as the Swift version and experimental features,
+  ///   if it isn't the default: objects found by their source text (see
+  ///   `store(_:source:)`) are only reused for the same context.
+  ///   - textKeyMinimumLength: The size, in bytes of source, from which
+  ///     objects are keyed by their text. Keying a small object costs about
+  ///     what encoding it does, so only the root and larger objects are keyed.
+  public init(
+    store: CASStore = .current,
+    policy: SyntaxCASPolicy = .default,
+    parserContext: String = "",
+    textKeyMinimumLength: Int = 512
+  ) {
     self.store = store
     self.policy = policy
-    self.schemaBytes = Self.schemaBytes(policy)
-    self.isObjectKind = allSyntaxKinds.map { policy.objectKinds.contains($0) }
+    self.textKeyMinimumLength = textKeyMinimumLength
+    let configuration = Configuration.for(policy, parserContext: parserContext)
+    self.schemaBytes = configuration.schemaBytes
+    self.isObjectKind = configuration.isObjectKind
+    self.textKeyPrefix = configuration.textKeyPrefix
+    self.interfaceKeyPrefix = configuration.interfaceKeyPrefix
+    self.interfaceSchema = configuration.interfaceSchema
+  }
+
+  /// What a policy and parser context imply for the encoding, computed once
+  /// per process: a `SyntaxCAS` per file, or per thread, then costs nothing.
+  private struct Configuration: Sendable {
+    let schemaBytes: [UInt8]
+    let isObjectKind: [Bool]
+    let textKeyPrefix: [UInt8]
+    let interfaceKeyPrefix: [UInt8]
+    let interfaceSchema: CASID
+
+    private struct Key: Hashable {
+      let policy: SyntaxCASPolicy
+      let parserContext: String
+    }
+
+    private static let cache = Mutex<[Key: Configuration]>([:])
+
+    static func `for`(_ policy: SyntaxCASPolicy, parserContext: String) -> Configuration {
+      let key = Key(policy: policy, parserContext: parserContext)
+      if let configuration = cache.withLock({ $0[key] }) {
+        return configuration
+      }
+      let schemaBytes = SyntaxCAS.schemaBytes(policy)
+      let interfaceKeyPrefix = Array("swiftsyntax.cas.interface.v1\n".utf8) + BLAKE3.hash(schemaBytes)
+      let configuration = Configuration(
+        schemaBytes: schemaBytes,
+        isObjectKind: allSyntaxKinds.map { policy.objectKinds.contains($0) },
+        textKeyPrefix: Array("swiftsyntax.cas.text.v1\n\(parserContext)\n".utf8) + BLAKE3.hash(schemaBytes),
+        interfaceKeyPrefix: interfaceKeyPrefix,
+        interfaceSchema: CASID(schema: .builtin, bytes: BLAKE3.hash(interfaceKeyPrefix))
+      )
+      cache.withLock { $0[key] = configuration }
+      return configuration
+    }
   }
 
   // MARK: Storing
@@ -109,11 +178,42 @@ public final class SyntaxCAS {
   /// Stores `node` and everything in it, and returns the ID of its object.
   ///
   /// The root is stored as an object whatever its kind.
+  ///
+  /// Pass the tree's `source` text to skip encoding what is already stored:
+  /// each object's source text is hashed, and the action cache maps that to
+  /// the object's ID, so a subtree whose text was stored before costs a hash
+  /// and a lookup. This relies on a node's tree being determined by its kind,
+  /// its source text, and the kind of the token before it, for the parser
+  /// configuration `parserContext` names. It is only used with builtin stores.
   @discardableResult
-  public func store(_ node: some SyntaxProtocol) throws(CASKitError) -> CASID {
+  public func store(_ node: some SyntaxProtocol, source: String? = nil) throws(CASKitError) -> CASID {
     storedArenas.append(node.raw.arena)
-    var encoder = Encoder(cas: self, checkOverflow: node.hasMaximumNestingLevelOverflow)
+    var sourceText: SourceText?
+    if let source, store.hashSchema == .builtin {
+      sourceText = SourceText(source)
+      precondition(sourceText!.bytes.count == node.totalLength.utf8Length, "source isn't the tree's text")
+      sourceTexts.append(sourceText!)
+    }
+    var encoder = Encoder(cas: self, checkOverflow: node.hasMaximumNestingLevelOverflow, source: sourceText)
     return store.id(of: try encoder.object(node.raw))
+  }
+
+  /// A copy of a source text, alive while nodes may refer to it.
+  private final class SourceText {
+    let bytes: UnsafeMutableRawBufferPointer
+
+    init(_ string: String) {
+      var string = string
+      bytes = string.withUTF8 { utf8 in
+        let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: utf8.count, alignment: 1)
+        bytes.copyMemory(from: UnsafeRawBufferPointer(utf8))
+        return bytes
+      }
+    }
+
+    deinit {
+      bytes.deallocate()
+    }
   }
 
   private struct Encoder {
@@ -121,9 +221,23 @@ public final class SyntaxCAS {
     /// Whether any node may have overflowed the parser's nesting limit, so
     /// the flag must be looked up per node. Normally false.
     let checkOverflow: Bool
+    /// The tree's text, to key objects by their text.
+    let source: SourceText?
+    /// Where the next node starts in `source`, and the kind of the token
+    /// before it.
+    var offset = 0
+    var previousTokenKind: UInt8 = 0xFF
 
-    mutating func object(_ raw: RawSyntax) throws(CASKitError) -> ObjectRef {
+    mutating func object(_ raw: RawSyntax, isRoot: Bool = true) throws(CASKitError) -> ObjectRef {
       if let ref = cas.objects[raw.id] {
+        skip(raw)
+        return ref
+      }
+      let key = isRoot || raw.byteLength >= cas.textKeyMinimumLength ? textKey(raw) : nil
+      if let key, let ref = try cas.cachedObject(forKey: key) {
+        cas.objects[raw.id] = ref
+        cas.statistics.reusedObjects += 1
+        skip(raw)
         return ref
       }
       var data: [UInt8] = []
@@ -138,7 +252,42 @@ public final class SyntaxCAS {
       cas.objects[raw.id] = ref
       cas.statistics.storedObjects += 1
       cas.statistics.storedBytes += data.count
+      if let key {
+        try cas.cacheObject(ref, forKey: key)
+      }
       return ref
+    }
+
+    /// Moves past `raw` without encoding it.
+    mutating func skip(_ raw: RawSyntax) {
+      offset += Int(raw.byteLength)
+      if let kind = lastTokenKind(raw) {
+        previousTokenKind = kind
+      }
+    }
+
+    func lastTokenKind(_ raw: RawSyntax) -> UInt8? {
+      if let token = raw.tokenView {
+        return token.rawKind.rawValue
+      }
+      for child in raw.layoutView!.children.reversed() {
+        if let child, let kind = lastTokenKind(child) {
+          return kind
+        }
+      }
+      return nil
+    }
+
+    /// The action cache key of `raw`'s object by its source text, or `nil`
+    /// without a source.
+    func textKey(_ raw: RawSyntax) -> CASID? {
+      guard let source else { return nil }
+      let text = UnsafeRawBufferPointer(rebasing: source.bytes[offset..<(offset + Int(raw.byteLength))])
+      var key = cas.textKeyPrefix
+      appendVarint(SyntaxCAS.index(of: raw.kind), &key)
+      key.append(previousTokenKind)
+      key += BLAKE3.hash(text)
+      return CASID(schema: .builtin, bytes: BLAKE3.hash(key))
     }
 
     mutating func node(
@@ -149,7 +298,7 @@ public final class SyntaxCAS {
     ) throws(CASKitError) {
       if !isRoot, cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
         data.append(Tag.ref)
-        refs.append(try object(raw))
+        refs.append(try object(raw, isRoot: false))
         return
       }
       if let token = raw.tokenView {
@@ -174,6 +323,8 @@ public final class SyntaxCAS {
           appendVarint(SyntaxCAS.diagnosticKindIndex[diagnostic.kind]!, &data)
           appendVarint(Int(diagnostic.byteOffset), &data)
         }
+        offset += Int(raw.byteLength)
+        previousTokenKind = kind.rawValue
         return
       }
       let children = raw.layoutView!.children
@@ -204,18 +355,218 @@ public final class SyntaxCAS {
     }
   }
 
-  /// The ID of the object `node` was stored as, by this `SyntaxCAS`: for a
-  /// node the policy stores as an object (or the root), once a tree
-  /// containing it was stored. `nil` otherwise.
+  private func cachedObject(forKey key: CASID) throws(CASKitError) -> ObjectRef? {
+    let id: CASID?
+    do {
+      id = try store.cachedValue(forKey: key)
+    } catch {
+      throw .cas(error)
+    }
+    return id.flatMap { store.ref(for: $0) }
+  }
+
+  private func cacheObject(_ ref: ObjectRef, forKey key: CASID) throws(CASKitError) {
+    do {
+      try store.cacheValue(store.id(of: ref), forKey: key)
+    } catch {
+      // A key maps to one value forever. Another value means the text didn't
+      // determine the tree: count it, and keep the object just stored.
+      statistics.textKeyConflicts += 1
+    }
+  }
+
+  /// The ID of the object `node` was stored as: for a node the policy stores
+  /// as an object (or the root), once a tree containing it was stored. `nil`
+  /// otherwise.
   ///
   /// This is how to get the ID of a subtree, such as a function:
   ///
   /// ```swift
-  /// try cas.store(file)
+  /// try cas.store(file, source: source)
   /// let id = cas.id(of: memberBlockItem)
   /// ```
   public func id(of node: some SyntaxProtocol) -> CASID? {
-    objects[node.raw.id].map { store.id(of: $0) }
+    objectRef(of: Syntax(node)).map { store.id(of: $0) }
+  }
+
+  /// The object of `node`, resolving it through the objects of its
+  /// ancestors if storing skipped it (because its ancestor was stored before).
+  private func objectRef(of node: Syntax) -> ObjectRef? {
+    if let ref = objects[node.raw.id] {
+      return ref
+    }
+    guard isObjectKind[SyntaxCAS.index(of: node.raw.kind)], let parent = node.parent else {
+      return nil
+    }
+    // The closest ancestor that is an object holds the node's ref.
+    var ancestor = parent
+    while objects[ancestor.raw.id] == nil {
+      guard let next = ancestor.parent else { return nil }
+      if isObjectKind[SyntaxCAS.index(of: ancestor.raw.kind)] {
+        guard objectRef(of: ancestor) != nil else { return nil }
+        break
+      }
+      ancestor = next
+    }
+    resolveChildObjects(of: ancestor.raw, objects[ancestor.raw.id]!)
+    return objects[node.raw.id]
+  }
+
+  /// Records the objects of the object nodes directly inside `raw`, whose
+  /// object is `ref`: its refs are their objects, in encoding order.
+  private func resolveChildObjects(of raw: RawSyntax, _ ref: ObjectRef) {
+    guard let object = try? store.load(ref) else { return }
+    var next = 1
+    func visit(_ raw: RawSyntax, isRoot: Bool) {
+      if !isRoot, isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+        if next < object.refCount, objects[raw.id] == nil {
+          objects[raw.id] = object.ref(at: next)
+        }
+        next += 1
+        return
+      }
+      guard let layout = raw.layoutView else { return }
+      for child in layout.children {
+        if let child {
+          visit(child, isRoot: false)
+        }
+      }
+    }
+    visit(raw, isRoot: true)
+  }
+
+  // MARK: Interfaces
+
+  /// The ID of `node`'s interface: what other declarations see of it.
+  ///
+  /// The interface leaves out trivia, and the bodies of functions,
+  /// initializers, deinitializers, and accessors, and uses the interface IDs
+  /// of the objects in the node in place of their contents. So editing a body,
+  /// a comment, or whitespace keeps it; changing a signature, a property's
+  /// type or initializer, or a member's interface changes it.
+  ///
+  /// Available for the same nodes as ``id(of:)``. Interface IDs are cached in
+  /// the action cache by object ID, so they're computed once per object.
+  public func interfaceID(of node: some SyntaxProtocol) throws(CASKitError) -> CASID? {
+    guard let ref = objectRef(of: Syntax(node)) else { return nil }
+    return try interfaceID(node.raw, ref)
+  }
+
+  private func interfaceID(_ raw: RawSyntax, _ ref: ObjectRef) throws(CASKitError) -> CASID {
+    if let id = interfaces[ref] {
+      return id
+    }
+    let builtin = store.hashSchema == .builtin
+    let key = CASID(schema: .builtin, bytes: BLAKE3.hash(interfaceKeyPrefix + store.id(of: ref).bytes))
+    if builtin, let cached = try cachedValue(forKey: key) {
+      interfaces[ref] = cached
+      return cached
+    }
+    let object: CASObject?
+    do {
+      object = try store.load(ref)
+    } catch {
+      throw .cas(error)
+    }
+    guard let object else {
+      throw .contentMissing(store.id(of: ref))
+    }
+    var writer = InterfaceWriter(cas: self, object: object)
+    try writer.node(raw, isRoot: true, parentKind: nil)
+    let id = CASID.hashBuiltinObject(data: writer.data, refs: writer.refs)
+    interfaces[ref] = id
+    if builtin {
+      do {
+        try store.cacheValue(id, forKey: key)
+      } catch {
+        throw .cas(error)
+      }
+    }
+    return id
+  }
+
+  private func cachedValue(forKey key: CASID) throws(CASKitError) -> CASID? {
+    do {
+      return try store.cachedValue(forKey: key)
+    } catch {
+      throw .cas(error)
+    }
+  }
+
+  /// Writes the interface encoding of a node: its encoding without trivia,
+  /// with bodies replaced by a tag, and with the interface IDs of its objects.
+  private struct InterfaceWriter {
+    let cas: SyntaxCAS
+    let object: CASObject
+    var nextRef = 1
+    var data: [UInt8] = []
+    var refs: [CASID]
+
+    init(cas: SyntaxCAS, object: CASObject) {
+      self.cas = cas
+      self.object = object
+      self.refs = [cas.interfaceSchema]
+    }
+
+    mutating func node(_ raw: RawSyntax, isRoot: Bool, parentKind: SyntaxKind?) throws(CASKitError) {
+      if !isRoot, cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+        guard nextRef < object.refCount else {
+          throw .malformed("object has fewer refs than its tree", path: "\(object.id)")
+        }
+        data.append(Tag.ref)
+        refs.append(try cas.interfaceID(raw, object.ref(at: nextRef)))
+        nextRef += 1
+        return
+      }
+      if Self.isBody(raw.kind, in: parentKind) {
+        data.append(Tag.body)
+        nextRef += objectCount(raw)
+        return
+      }
+      if let token = raw.tokenView {
+        let kind = token.rawKind
+        let text = token.rawText
+        let isDefaultText = kind.defaultText.map { $0 == text } ?? false
+        data.append(Tag.token | (token.presence == .missing ? Tag.missing : 0) | (isDefaultText ? Tag.defaultText : 0))
+        data.append(kind.rawValue)
+        if !isDefaultText { appendText(text, &data) }
+        return
+      }
+      let children = raw.layoutView!.children
+      data.append(Tag.layout)
+      appendVarint(SyntaxCAS.index(of: raw.kind), &data)
+      appendVarint(children.count, &data)
+      let bitmap = data.count
+      data.append(contentsOf: repeatElement(0, count: (children.count + 7) / 8))
+      for (slot, child) in children.enumerated() where child != nil {
+        data[bitmap + slot / 8] |= 1 << UInt8(slot % 8)
+      }
+      for child in children {
+        if let child {
+          try node(child, isRoot: false, parentKind: raw.kind)
+        }
+      }
+    }
+
+    /// Bodies: of functions, initializers, deinitializers, and accessors, and
+    /// the implicit getter of a computed property or subscript.
+    static func isBody(_ kind: SyntaxKind, in parent: SyntaxKind?) -> Bool {
+      switch (kind, parent) {
+      case (.codeBlock, .functionDecl), (.codeBlock, .initializerDecl), (.codeBlock, .deinitializerDecl),
+        (.codeBlock, .accessorDecl), (.codeBlockItemList, .accessorBlock):
+        return true
+      default:
+        return false
+      }
+    }
+
+    /// The number of objects directly inside `raw`, which own refs.
+    func objectCount(_ raw: RawSyntax) -> Int {
+      if cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+        return 1
+      }
+      return raw.layoutView?.children.reduce(0) { $0 + ($1.map(objectCount) ?? 0) } ?? 0
+    }
   }
 
   // MARK: Loading
@@ -517,18 +868,25 @@ public final class SyntaxCAS {
   /// The schema object: what the encoding's numbers mean in this version of
   /// SwiftSyntax, and which kinds the policy stores as objects.
   private static func schemaBytes(_ policy: SyntaxCASPolicy) -> [UInt8] {
-    let tokenKinds = (0...UInt8.max).compactMap { RawTokenKind(rawValue: $0) }.map { "\($0)" }
     let text = """
       swiftsyntax.cas.v2
-      syntax-kinds \(allSyntaxKinds.map { "\($0)" }.joined(separator: ","))
-      token-kinds \(tokenKinds.joined(separator: ","))
-      token-diagnostic-kinds \(allTokenDiagnosticKinds.map { "\($0)" }.joined(separator: ","))
+      \(kindTables)
       object-kinds \(policy.objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
       trivia \(policy.ignoresTrivia ? "ignored" : "included")
 
       """
     return Array(text.utf8)
   }
+
+  /// The kind tables part of every schema, built once.
+  private static let kindTables: String = {
+    let tokenKinds = (0...UInt8.max).compactMap { RawTokenKind(rawValue: $0) }.map { "\($0)" }
+    return """
+      syntax-kinds \(allSyntaxKinds.map { "\($0)" }.joined(separator: ","))
+      token-kinds \(tokenKinds.joined(separator: ","))
+      token-diagnostic-kinds \(allTokenDiagnosticKinds.map { "\($0)" }.joined(separator: ","))
+      """
+  }()
 
   private func schema() throws(CASKitError) -> ObjectRef {
     if let schemaRef {
@@ -573,6 +931,8 @@ public final class SyntaxCAS {
     static let layout: UInt8 = 1
     static let token: UInt8 = 2
     static let ref: UInt8 = 3
+    /// In interface encodings only: a body, left out.
+    static let body: UInt8 = ref | (1 << 2)
 
     // Layout flags.
     static let overflow: UInt8 = 1 << 2
