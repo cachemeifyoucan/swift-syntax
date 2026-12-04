@@ -24,6 +24,7 @@ if buildDynamicLibrary {
   ]
 } else {
   products = [
+    .library(name: "SwiftSyntaxCAS", targets: ["SwiftSyntaxCAS"]),
     .library(name: "SwiftBasicFormat", targets: ["SwiftBasicFormat"]),
     .library(name: "SwiftCompilerPlugin", targets: ["SwiftCompilerPlugin"]),
     .library(name: "SwiftDiagnostics", targets: ["SwiftDiagnostics"]),
@@ -49,13 +50,23 @@ if buildDynamicLibrary {
 let package = Package(
   name: "swift-syntax",
   platforms: [
-    .macOS(.v10_15),
+    // macOS 15 for the CAS trait: swift-cas-kit requires it.
+    .macOS(.v15),
     .iOS(.v13),
     .tvOS(.v13),
     .watchOS(.v6),
     .macCatalyst(.v13),
   ],
   products: products,
+  traits: [
+    .trait(
+      name: "CAS",
+      description: "Store syntax trees in a content-addressable store, using swift-cas-kit (SwiftSyntaxCAS)."
+    )
+  ],
+  dependencies: [
+    .package(path: "../swift-cas-kit")
+  ],
   targets: [
     // MARK: - Internal helper targets
     .target(
@@ -242,6 +253,25 @@ let package = Package(
       name: "SwiftSyntaxTest",
       dependencies: ["_SwiftSyntaxTestSupport", "SwiftSyntax", "SwiftSyntaxBuilder"],
       swiftSettings: swiftSyntaxSwiftSettings
+    ),
+
+    // MARK: SwiftSyntaxCAS
+
+    .target(
+      name: "SwiftSyntaxCAS",
+      dependencies: [
+        "SwiftSyntax",
+        .product(name: "CASKit", package: "swift-cas-kit", condition: .when(traits: ["CAS"])),
+      ],
+      exclude: ["generate-kind-tables.py"]
+    ),
+
+    .testTarget(
+      name: "SwiftSyntaxCASTest",
+      dependencies: [
+        "_SwiftSyntaxTestSupport", "SwiftParser", "SwiftSyntax", "SwiftSyntaxBuilder", "SwiftSyntaxCAS",
+        .product(name: "CASKit", package: "swift-cas-kit", condition: .when(traits: ["CAS"])),
+      ]
     ),
 
     // MARK: Version marker modules
