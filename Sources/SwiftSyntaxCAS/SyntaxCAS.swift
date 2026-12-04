@@ -34,14 +34,40 @@ public struct SyntaxCASPolicy: Sendable, Hashable {
   /// keeps every ID. Trees load without trivia, so they don't round-trip.
   public var ignoresTrivia: Bool
 
-  public init(objectKinds: Set<SyntaxKind>, ignoresTrivia: Bool = false) {
+  /// Whether each body (of a function, initializer, deinitializer, or
+  /// accessor, or a computed property's getter) is an object of its own,
+  /// so that it has an ID, and changing it rewrites only it.
+  public var bodiesAreObjects: Bool
+
+  /// Whether nodes inside bodies can be objects. If not, a body is encoded
+  /// whole, in its own object or its declaration's: cheaper to store, but
+  /// equal statements in different bodies aren't shared.
+  public var objectsInBodies: Bool
+
+  public init(
+    objectKinds: Set<SyntaxKind>,
+    ignoresTrivia: Bool = false,
+    bodiesAreObjects: Bool = false,
+    objectsInBodies: Bool = true
+  ) {
     self.objectKinds = objectKinds
     self.ignoresTrivia = ignoresTrivia
+    self.bodiesAreObjects = bodiesAreObjects
+    self.objectsInBodies = objectsInBodies
   }
 
   /// Source files, and each statement, declaration, or member at block level:
   /// the granularity at which code is usually cached and changed.
   public static let `default` = SyntaxCASPolicy(objectKinds: [.sourceFile, .codeBlockItem, .memberBlockItem])
+
+  /// Objects at the granularity of declarations: files, their top-level
+  /// items, members, and each body as a whole. Cheaper than the default for
+  /// a cache of declarations, which doesn't use objects inside bodies.
+  public static let declarations = SyntaxCASPolicy(
+    objectKinds: SyntaxCASPolicy.default.objectKinds,
+    bodiesAreObjects: true,
+    objectsInBodies: false
+  )
 
   /// The default object kinds, ignoring trivia: IDs of syntactic structure.
   public static let ignoringTrivia = SyntaxCASPolicy(
@@ -228,7 +254,12 @@ public final class SyntaxCAS {
     var offset = 0
     var previousTokenKind: UInt8 = 0xFF
 
-    mutating func object(_ raw: RawSyntax, isRoot: Bool = true) throws(CASKitError) -> ObjectRef {
+    mutating func object(
+      _ raw: RawSyntax,
+      isRoot: Bool = true,
+      parent: SyntaxKind? = nil,
+      insideBody: Bool = false
+    ) throws(CASKitError) -> ObjectRef {
       if let ref = cas.objects[raw.id] {
         skip(raw)
         return ref
@@ -242,7 +273,7 @@ public final class SyntaxCAS {
       }
       var data: [UInt8] = []
       var refs = [try cas.schema()]
-      try node(raw, &data, &refs, isRoot: true)
+      try node(raw, &data, &refs, isRoot: true, parent: parent, insideBody: insideBody)
       let ref: ObjectRef
       do {
         ref = try cas.store.store(data: data, refs: refs)
@@ -294,11 +325,13 @@ public final class SyntaxCAS {
       _ raw: RawSyntax,
       _ data: inout [UInt8],
       _ refs: inout [ObjectRef],
-      isRoot: Bool
+      isRoot: Bool,
+      parent: SyntaxKind?,
+      insideBody: Bool
     ) throws(CASKitError) {
-      if !isRoot, cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+      if !isRoot, cas.isObject(raw.kind, parent: parent, insideBody: insideBody) {
         data.append(Tag.ref)
-        refs.append(try object(raw, isRoot: false))
+        refs.append(try object(raw, isRoot: false, parent: parent, insideBody: insideBody))
         return
       }
       if let token = raw.tokenView {
@@ -337,9 +370,10 @@ public final class SyntaxCAS {
       for (slot, child) in children.enumerated() where child != nil {
         data[bitmap + slot / 8] |= 1 << UInt8(slot % 8)
       }
+      let childrenInsideBody = SyntaxCAS.childrenInsideBody(raw.kind, parent: parent, insideBody: insideBody)
       for child in children {
         if let child {
-          try node(child, &data, &refs, isRoot: false)
+          try node(child, &data, &refs, isRoot: false, parent: raw.kind, insideBody: childrenInsideBody)
         }
       }
     }
@@ -395,30 +429,39 @@ public final class SyntaxCAS {
     if let ref = objects[node.raw.id] {
       return ref
     }
-    guard isObjectKind[SyntaxCAS.index(of: node.raw.kind)], let parent = node.parent else {
+    let context = Self.context(of: node)
+    guard isObject(node.raw.kind, parent: context.parent, insideBody: context.insideBody), let parent = node.parent
+    else {
       return nil
     }
     // The closest ancestor that is an object holds the node's ref.
     var ancestor = parent
     while objects[ancestor.raw.id] == nil {
       guard let next = ancestor.parent else { return nil }
-      if isObjectKind[SyntaxCAS.index(of: ancestor.raw.kind)] {
+      let ancestorContext = Self.context(of: ancestor)
+      if isObject(ancestor.raw.kind, parent: ancestorContext.parent, insideBody: ancestorContext.insideBody) {
         guard objectRef(of: ancestor) != nil else { return nil }
         break
       }
       ancestor = next
     }
-    resolveChildObjects(of: ancestor.raw, objects[ancestor.raw.id]!)
+    let ancestorContext = Self.context(of: ancestor)
+    resolveChildObjects(
+      of: ancestor.raw,
+      objects[ancestor.raw.id]!,
+      parent: ancestorContext.parent,
+      insideBody: ancestorContext.insideBody
+    )
     return objects[node.raw.id]
   }
 
   /// Records the objects of the object nodes directly inside `raw`, whose
   /// object is `ref`: its refs are their objects, in encoding order.
-  private func resolveChildObjects(of raw: RawSyntax, _ ref: ObjectRef) {
+  private func resolveChildObjects(of raw: RawSyntax, _ ref: ObjectRef, parent: SyntaxKind?, insideBody: Bool) {
     guard let object = try? store.load(ref) else { return }
     var next = 1
-    func visit(_ raw: RawSyntax, isRoot: Bool) {
-      if !isRoot, isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+    func visit(_ raw: RawSyntax, isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) {
+      if !isRoot, isObject(raw.kind, parent: parent, insideBody: insideBody) {
         if next < object.refCount, objects[raw.id] == nil {
           objects[raw.id] = object.ref(at: next)
         }
@@ -426,13 +469,14 @@ public final class SyntaxCAS {
         return
       }
       guard let layout = raw.layoutView else { return }
+      let childrenInsideBody = SyntaxCAS.childrenInsideBody(raw.kind, parent: parent, insideBody: insideBody)
       for child in layout.children {
         if let child {
-          visit(child, isRoot: false)
+          visit(child, isRoot: false, parent: raw.kind, insideBody: childrenInsideBody)
         }
       }
     }
-    visit(raw, isRoot: true)
+    visit(raw, isRoot: true, parent: parent, insideBody: insideBody)
   }
 
   // MARK: Interfaces
@@ -449,10 +493,16 @@ public final class SyntaxCAS {
   /// the action cache by object ID, so they're computed once per object.
   public func interfaceID(of node: some SyntaxProtocol) throws(CASKitError) -> CASID? {
     guard let ref = objectRef(of: Syntax(node)) else { return nil }
-    return try interfaceID(node.raw, ref)
+    let context = Self.context(of: Syntax(node))
+    return try interfaceID(node.raw, ref, parent: context.parent, insideBody: context.insideBody)
   }
 
-  private func interfaceID(_ raw: RawSyntax, _ ref: ObjectRef) throws(CASKitError) -> CASID {
+  private func interfaceID(
+    _ raw: RawSyntax,
+    _ ref: ObjectRef,
+    parent: SyntaxKind?,
+    insideBody: Bool
+  ) throws(CASKitError) -> CASID {
     if let id = interfaces[ref] {
       return id
     }
@@ -472,7 +522,7 @@ public final class SyntaxCAS {
       throw .contentMissing(store.id(of: ref))
     }
     var writer = InterfaceWriter(cas: self, object: object)
-    try writer.node(raw, isRoot: true, parentKind: nil)
+    try writer.node(raw, isRoot: true, parent: parent, insideBody: insideBody)
     let id = CASID.hashBuiltinObject(data: writer.data, refs: writer.refs)
     interfaces[ref] = id
     if builtin {
@@ -508,19 +558,19 @@ public final class SyntaxCAS {
       self.refs = [cas.interfaceSchema]
     }
 
-    mutating func node(_ raw: RawSyntax, isRoot: Bool, parentKind: SyntaxKind?) throws(CASKitError) {
-      if !isRoot, cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+    mutating func node(_ raw: RawSyntax, isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) throws(CASKitError) {
+      if !isRoot, SyntaxCAS.isBody(raw.kind, in: parent) {
+        data.append(Tag.body)
+        nextRef += objectCount(raw, parent: parent, insideBody: insideBody)
+        return
+      }
+      if !isRoot, cas.isObject(raw.kind, parent: parent, insideBody: insideBody) {
         guard nextRef < object.refCount else {
           throw .malformed("object has fewer refs than its tree", path: "\(object.id)")
         }
         data.append(Tag.ref)
-        refs.append(try cas.interfaceID(raw, object.ref(at: nextRef)))
+        refs.append(try cas.interfaceID(raw, object.ref(at: nextRef), parent: parent, insideBody: insideBody))
         nextRef += 1
-        return
-      }
-      if Self.isBody(raw.kind, in: parentKind) {
-        data.append(Tag.body)
-        nextRef += objectCount(raw)
         return
       }
       if let token = raw.tokenView {
@@ -541,31 +591,25 @@ public final class SyntaxCAS {
       for (slot, child) in children.enumerated() where child != nil {
         data[bitmap + slot / 8] |= 1 << UInt8(slot % 8)
       }
+      let childrenInsideBody = SyntaxCAS.childrenInsideBody(raw.kind, parent: parent, insideBody: insideBody)
       for child in children {
         if let child {
-          try node(child, isRoot: false, parentKind: raw.kind)
+          try node(child, isRoot: false, parent: raw.kind, insideBody: childrenInsideBody)
         }
       }
     }
 
-    /// Bodies: of functions, initializers, deinitializers, and accessors, and
-    /// the implicit getter of a computed property or subscript.
-    static func isBody(_ kind: SyntaxKind, in parent: SyntaxKind?) -> Bool {
-      switch (kind, parent) {
-      case (.codeBlock, .functionDecl), (.codeBlock, .initializerDecl), (.codeBlock, .deinitializerDecl),
-        (.codeBlock, .accessorDecl), (.codeBlockItemList, .accessorBlock):
-        return true
-      default:
-        return false
-      }
-    }
-
-    /// The number of objects directly inside `raw`, which own refs.
-    func objectCount(_ raw: RawSyntax) -> Int {
-      if cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] {
+    /// The number of objects in `raw` that aren't inside other objects: the
+    /// refs it owns.
+    func objectCount(_ raw: RawSyntax, parent: SyntaxKind?, insideBody: Bool) -> Int {
+      if cas.isObject(raw.kind, parent: parent, insideBody: insideBody) {
         return 1
       }
-      return raw.layoutView?.children.reduce(0) { $0 + ($1.map(objectCount) ?? 0) } ?? 0
+      guard let layout = raw.layoutView else { return 0 }
+      let childrenInsideBody = SyntaxCAS.childrenInsideBody(raw.kind, parent: parent, insideBody: insideBody)
+      return layout.children.reduce(0) {
+        $0 + ($1.map { objectCount($0, parent: raw.kind, insideBody: childrenInsideBody) } ?? 0)
+      }
     }
   }
 
@@ -597,7 +641,12 @@ public final class SyntaxCAS {
     return node
   }
 
-  private func node(ofObject ref: ObjectRef, arena: RawSyntaxArena) throws(CASKitError) -> RawSyntax {
+  private func node(
+    ofObject ref: ObjectRef,
+    arena: RawSyntaxArena,
+    parent: SyntaxKind? = nil,
+    insideBody: Bool = false
+  ) throws(CASKitError) -> RawSyntax {
     if let raw = nodes[ref] {
       return raw
     }
@@ -616,7 +665,7 @@ public final class SyntaxCAS {
     }
     try checkSchema(object.ref(at: 0), path: path)
     var decoder = Decoder(cas: self, object: object, arena: arena, path: path)
-    let raw = try decoder.node(isRoot: true)
+    let raw = try decoder.node(isRoot: true, parent: parent, insideBody: insideBody)
     guard decoder.offset == object.dataCount, decoder.nextRef == object.refCount else {
       throw .malformed("trailing bytes or refs", path: path)
     }
@@ -726,16 +775,16 @@ public final class SyntaxCAS {
       }
     }
 
-    mutating func node(isRoot: Bool) throws(CASKitError) -> RawSyntax {
+    mutating func node(isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) throws(CASKitError) -> RawSyntax {
       let tag = try byte()
       switch tag & Tag.kindMask {
       case Tag.ref where !isRoot && tag == Tag.ref:
         guard nextRef < object.refCount else {
           throw malformed("more ref slots than refs")
         }
-        let raw = try cas.node(ofObject: object.ref(at: nextRef), arena: arena)
+        let raw = try cas.node(ofObject: object.ref(at: nextRef), arena: arena, parent: parent, insideBody: insideBody)
         nextRef += 1
-        guard cas.isObjectKind[SyntaxCAS.index(of: raw.kind)] else {
+        guard cas.isObject(raw.kind, parent: parent, insideBody: insideBody) else {
           throw malformed("a \(raw.kind) is stored as an object, but the policy encodes it inline")
         }
         return raw
@@ -745,7 +794,7 @@ public final class SyntaxCAS {
         guard tokenNumber < tokenKindsByNumber.count, let kind = tokenKindsByNumber[tokenNumber] else {
           throw malformed("token kind \(tokenNumber) isn't known to this version of SwiftSyntax")
         }
-        guard isRoot || !cas.isObjectKind[0] else {
+        guard isRoot || !cas.isObject(.token, parent: parent, insideBody: insideBody) else {
           throw malformed("a token is encoded inline, but the policy stores it as an object")
         }
         let text: SyntaxText
@@ -800,8 +849,7 @@ public final class SyntaxCAS {
             "syntax kind \(kindNumber) isn't known to this version of SwiftSyntax, or has another layout in it"
           )
         }
-        let kindIndex = SyntaxCAS.index(of: kind)
-        guard isRoot || !cas.isObjectKind[kindIndex] else {
+        guard isRoot || !cas.isObject(kind, parent: parent, insideBody: insideBody) else {
           throw malformed("a \(kind) is encoded inline, but the policy stores it as an object")
         }
         let count = try varint()
@@ -814,11 +862,12 @@ public final class SyntaxCAS {
         if count % 8 != 0, object.unsafeData[bitmap + bitmapSize - 1] >> UInt8(count % 8) != 0 {
           throw malformed("layout bitmap has bits past its slots")
         }
+        let childrenInsideBody = SyntaxCAS.childrenInsideBody(kind, parent: parent, insideBody: insideBody)
         var children: [RawSyntax?] = []
         children.reserveCapacity(count)
         for slot in 0..<count {
           if object.unsafeData[bitmap + slot / 8] & (1 << UInt8(slot % 8)) != 0 {
-            children.append(try node(isRoot: false))
+            children.append(try node(isRoot: false, parent: kind, insideBody: childrenInsideBody))
           } else {
             children.append(nil)
           }
@@ -868,6 +917,50 @@ public final class SyntaxCAS {
     return ids
   }
 
+  // MARK: Policy
+
+  /// Whether a node of `kind`, child of a `parent`, inside a body or not, is
+  /// stored as an object. Everything that walks objects decides with this.
+  fileprivate func isObject(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
+    if insideBody && !policy.objectsInBodies {
+      return false
+    }
+    if Self.isBody(kind, in: parent) {
+      return policy.bodiesAreObjects
+    }
+    return isObjectKind[SyntaxCAS.index(of: kind)]
+  }
+
+  /// Bodies: of functions, initializers, deinitializers, and accessors, and
+  /// the implicit getter of a computed property or subscript.
+  fileprivate static func isBody(_ kind: SyntaxKind, in parent: SyntaxKind?) -> Bool {
+    switch (kind, parent) {
+    case (.codeBlock, .functionDecl), (.codeBlock, .initializerDecl), (.codeBlock, .deinitializerDecl),
+      (.codeBlock, .accessorDecl), (.codeBlockItemList, .accessorBlock):
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// Whether the children of a node of `kind`, child of `parent`, are inside
+  /// a body.
+  fileprivate static func childrenInsideBody(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
+    insideBody || isBody(kind, in: parent)
+  }
+
+  /// The parent kind of `node`, and whether it is inside a body.
+  private static func context(of node: Syntax) -> (parent: SyntaxKind?, insideBody: Bool) {
+    var ancestor = node.parent
+    while let current = ancestor {
+      if isBody(current.kind, in: current.parent?.kind) {
+        return (node.parent?.kind, true)
+      }
+      ancestor = current.parent
+    }
+    return (node.parent?.kind, false)
+  }
+
   // MARK: Checks
 
   /// Problems with the kind tables, which `generate-kind-tables.py` builds:
@@ -913,6 +1006,8 @@ public final class SyntaxCAS {
       swiftsyntax.cas.v3
       object-kinds \(policy.objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
       trivia \(policy.ignoresTrivia ? "ignored" : "included")
+      bodies \(policy.bodiesAreObjects ? "objects" : "inline")
+      objects-in-bodies \(policy.objectsInBodies ? "yes" : "no")
 
       """
     return Array(text.utf8)
