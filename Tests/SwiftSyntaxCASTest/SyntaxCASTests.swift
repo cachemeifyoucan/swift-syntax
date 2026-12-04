@@ -142,6 +142,84 @@ final class SyntaxCASTests: XCTestCase {
     )
   }
 
+  func testTextKeysReuseObjects() throws {
+    let store = CASStore.inMemory()
+    let source = "struct S {\n  func f() -> Int { 1 }\n  func g() {}\n}\n\nlet x = 1\n"
+    let first = SyntaxCAS(store: store, textKeyMinimumLength: 0)
+    let firstTree = Parser.parse(source: source)
+    let id = try first.store(firstTree, source: source)
+
+    // Another process parses the same text: the whole file is one lookup.
+    let second = SyntaxCAS(store: store, textKeyMinimumLength: 0)
+    let secondTree = Parser.parse(source: source)
+    XCTAssertEqual(try second.store(secondTree, source: source), id)
+    XCTAssertEqual(second.statistics.storedObjects, 0)
+    XCTAssertEqual(second.statistics.reusedObjects, 1)
+    // Subtrees it skipped still have IDs, resolved through the file's object.
+    let member = secondTree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+    let firstMember = firstTree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+    XCTAssertEqual(second.id(of: member), first.id(of: firstMember))
+
+    // An edit: only what changed is encoded, and the IDs are the full ones.
+    let edited = source.replacingOccurrences(of: "{ 1 }", with: "{ 2 }")
+    let third = SyntaxCAS(store: store, textKeyMinimumLength: 0)
+    let editedTree = Parser.parse(source: edited)
+    let editedID = try third.store(editedTree, source: edited)
+    XCTAssertGreaterThan(third.statistics.reusedObjects, 0)
+    XCTAssertLessThanOrEqual(third.statistics.storedObjects, 4)
+    XCTAssertEqual(editedID, try SyntaxCAS(store: .inMemory()).store(Parser.parse(source: edited)))
+    XCTAssertEqual(third.statistics.textKeyConflicts, 0)
+
+    // By default, only the root and objects of 512 bytes or more are keyed:
+    // the members here are encoded again, the file isn't.
+    let fourth = SyntaxCAS(store: store)
+    try fourth.store(Parser.parse(source: edited), source: edited)
+    XCTAssertEqual(fourth.statistics.reusedObjects, 1)
+    XCTAssertEqual(fourth.statistics.storedObjects, 0)
+  }
+
+  func testInterfaceIDs() throws {
+    let cas = SyntaxCAS(store: .inMemory())
+    func store(_ source: String) throws -> (file: CASID, type: CASID, member: CASID) {
+      let tree = Parser.parse(source: source)
+      try cas.store(tree, source: source)
+      let type = tree.statements.first!
+      let member = type.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+      return (
+        try XCTUnwrap(cas.interfaceID(of: tree)), try XCTUnwrap(cas.interfaceID(of: type)),
+        try XCTUnwrap(cas.interfaceID(of: member))
+      )
+    }
+    let original = try store("struct S {\n  func f() -> Int { 1 }\n}\n")
+    // Bodies, comments, and whitespace aren't part of the interface.
+    let body = try store("struct S {\n  func f() -> Int {\n    // Two.\n    2\n  }\n}\n")
+    XCTAssertEqual(body.member, original.member)
+    XCTAssertEqual(body.type, original.type)
+    XCTAssertEqual(body.file, original.file)
+    // Signatures are, and so is every container of a changed interface.
+    let signature = try store("struct S {\n  func f() -> Int8 { 1 }\n}\n")
+    XCTAssertNotEqual(signature.member, original.member)
+    XCTAssertNotEqual(signature.type, original.type)
+
+    // Computed properties: the getter is a body; an initializer isn't.
+    XCTAssertEqual(
+      try store("struct S {\n  var x: Int { 1 }\n}\n").member,
+      try store("struct S {\n  var x: Int { 2 }\n}\n").member
+    )
+    XCTAssertNotEqual(
+      try store("struct S {\n  var x = 1\n}\n").member,
+      try store("struct S {\n  var x = 2\n}\n").member
+    )
+
+    // Another SyntaxCAS on the store finds the cached interface IDs.
+    let source = "struct S {\n  func f() -> Int { 1 }\n}\n"
+    let tree = Parser.parse(source: source)
+    let other = SyntaxCAS(store: cas.store)
+    try other.store(tree, source: source)
+    let member = tree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+    XCTAssertEqual(try other.interfaceID(of: member), original.member)
+  }
+
   func testPersistence() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SyntaxCASTests-\(UUID())")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
