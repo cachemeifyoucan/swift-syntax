@@ -37,6 +37,9 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
     var unchangedLeaves = 0
     var unchangedIgnoringTrivia = 0
     var unchangedLeavesIgnoringTrivia = 0
+    /// Declarations whose interface (trivia and bodies left out) is unchanged.
+    var unchangedInterfaces = 0
+    var unchangedLeafInterfaces = 0
     var oldDeclarations = 0
     var newObjects = 0
     var newObjectBytes = 0
@@ -89,11 +92,14 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
       \(totals.files) modified files, \(totals.declarations) declarations in their new versions \
       (\(totals.leaves) leaves, \(containers) types and extensions containing others).
 
-      | Declarations keeping their ID | Exact | Ignoring trivia |
-      |---|---|---|
-      | All | \(percent(totals.unchanged, totals.declarations)) | \(percent(totals.unchangedIgnoringTrivia, totals.declarations)) |
-      | Leaves (functions, properties, ...) | \(percent(totals.unchangedLeaves, totals.leaves)) | \(percent(totals.unchangedLeavesIgnoringTrivia, totals.leaves)) |
-      | Containers (types, extensions) | \(percent(unchangedContainers, containers)) | \(percent(unchangedContainersIgnoringTrivia, containers)) |
+      | Declarations keeping their ID | Exact | Ignoring trivia | Interface |
+      |---|---|---|---|
+      | All | \(percent(totals.unchanged, totals.declarations)) | \(percent(totals.unchangedIgnoringTrivia, totals.declarations)) | \(percent(totals.unchangedInterfaces, totals.declarations)) |
+      | Leaves (functions, properties, ...) | \(percent(totals.unchangedLeaves, totals.leaves)) | \(percent(totals.unchangedLeavesIgnoringTrivia, totals.leaves)) | \(percent(totals.unchangedLeafInterfaces, totals.leaves)) |
+      | Containers (types, extensions) | \(percent(unchangedContainers, containers)) | \(percent(unchangedContainersIgnoringTrivia, containers)) | \(percent(totals.unchangedInterfaces - totals.unchangedLeafInterfaces, containers)) |
+
+      - Of the changed declarations (exact), \(percent(totals.unchangedInterfaces - totals.unchanged, totals.declarations - totals.unchanged)) \
+      changed only in bodies, trivia, or both: their interface is the same.
 
       - Changed declarations: \(totals.declarations - totals.unchanged) exact, \
       \(totals.declarations - totals.unchangedIgnoringTrivia) ignoring trivia: \
@@ -135,12 +141,26 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
     try ignoringTrivia.store(oldTree)
     try ignoringTrivia.store(newTree)
 
+    // Interfaces: the same trees with every body emptied, ignoring trivia.
+    let interfaces = SyntaxCAS(store: ignoringTriviaStore, policy: .ignoringTrivia)
+    let oldInterface = BodyRemover(viewMode: .all).rewrite(oldTree).cast(SourceFileSyntax.self)
+    let newInterface = BodyRemover(viewMode: .all).rewrite(newTree).cast(SourceFileSyntax.self)
+    try interfaces.store(oldInterface)
+    try interfaces.store(newInterface)
+    let oldInterfaces = Set(DeclarationCollector.collect(oldInterface).map { interfaces.id(of: $0.node)! })
+    let newInterfaceUnits = DeclarationCollector.collect(newInterface)
+
     let oldUnits = DeclarationCollector.collect(oldTree)
     let newUnits = DeclarationCollector.collect(newTree)
+    precondition(newInterfaceUnits.count == newUnits.count)
     let oldExact = Set(oldUnits.map { exact.id(of: $0.node)! })
     let oldIgnoringTrivia = Set(oldUnits.map { ignoringTrivia.id(of: $0.node)! })
     totals.oldDeclarations += oldUnits.count
-    for unit in newUnits {
+    for (unit, interfaceUnit) in zip(newUnits, newInterfaceUnits) {
+      if oldInterfaces.contains(interfaces.id(of: interfaceUnit.node)!) {
+        totals.unchangedInterfaces += 1
+        if unit.isLeaf { totals.unchangedLeafInterfaces += 1 }
+      }
       totals.declarations += 1
       if unit.isLeaf { totals.leaves += 1 }
       if oldExact.contains(exact.id(of: unit.node)!) {
@@ -181,8 +201,20 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
   }
 }
 
+/// Empties every body: what a declaration looks like to others.
+final class BodyRemover: SyntaxRewriter {
+  override func visit(_ node: CodeBlockSyntax) -> CodeBlockSyntax {
+    node.with(\.statements, [])
+  }
+
+  override func visit(_ node: AccessorBlockSyntax) -> AccessorBlockSyntax {
+    guard case .getter = node.accessors else { return super.visit(node) }
+    return node.with(\.accessors, .getter([]))
+  }
+}
+
 /// The declarations a cache would key: a file's top-level items, and every
-/// member of a type or extension.
+/// member of a type or extension, outside of bodies.
 final class DeclarationCollector: SyntaxVisitor {
   struct Unit {
     let node: Syntax
@@ -218,6 +250,16 @@ final class DeclarationCollector: SyntaxVisitor {
 
   override func visitPost(_ node: MemberBlockItemSyntax) {
     stack.removeLast()
+  }
+
+  // Declarations inside bodies (local types) aren't units of their own.
+  override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind {
+    .skipChildren
+  }
+
+  override func visit(_ node: AccessorBlockSyntax) -> SyntaxVisitorContinueKind {
+    if case .getter = node.accessors { return .skipChildren }
+    return .visitChildren
   }
 }
 #endif
