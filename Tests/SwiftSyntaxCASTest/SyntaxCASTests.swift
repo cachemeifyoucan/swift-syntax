@@ -240,7 +240,44 @@ final class SyntaxCASTests: XCTestCase {
     XCTAssertEqual(id.description, Self.goldenID)
   }
 
-  static let goldenID = "llvmcas://d5e675b0860d2ab37670ee97bb5556af71ddc83bf19388418c558409e38c2b14"
+  static let goldenID = "llvmcas://98f6b2e534cd69a2c08a03d775d948c0e00976f13170aa29dd29cb06b60a76f4"
+
+  func testDeclarationsPolicy() throws {
+    let store = CASStore.inMemory()
+    let cas = SyntaxCAS(store: store, policy: .declarations)
+    for file in try Self.swiftFiles(in: "SwiftParser").prefix(20) {
+      let source = try String(contentsOf: file, encoding: .utf8)
+      let id = try cas.store(Parser.parse(source: source), source: source)
+      let loaded = try SyntaxCAS(store: store, policy: .declarations).load(id)
+      XCTAssertEqual(loaded.description, source, file.lastPathComponent)
+    }
+
+    let source = "struct S {\n  func f() -> Int {\n    let x = 1\n    return x\n  }\n}\n"
+    let tree = Parser.parse(source: source)
+    try cas.store(tree, source: source)
+    let member = tree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+    let function = member.decl.cast(FunctionDeclSyntax.self)
+    let body = try XCTUnwrap(function.body)
+    // Members and bodies are objects; statements inside bodies aren't.
+    XCTAssertNotNil(cas.id(of: member))
+    XCTAssertNotNil(cas.id(of: body))
+    XCTAssertNil(cas.id(of: body.statements.first!))
+
+    // Editing a body stores a new body, member, type, and file, and keeps the
+    // interface.
+    let edited = source.replacingOccurrences(of: "let x = 1", with: "let x = 2")
+    let editedTree = Parser.parse(source: edited)
+    let before = cas.statistics.storedObjects
+    try cas.store(editedTree, source: edited)
+    XCTAssertLessThanOrEqual(cas.statistics.storedObjects - before, 4)
+    let editedMember = editedTree.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members.first!
+    XCTAssertNotEqual(cas.id(of: editedMember), cas.id(of: member))
+    XCTAssertEqual(try cas.interfaceID(of: editedMember), try cas.interfaceID(of: member))
+    XCTAssertEqual(
+      try SyntaxCAS(store: store, policy: .declarations).load(XCTUnwrap(cas.id(of: editedTree))).description,
+      edited
+    )
+  }
 
   func testPersistence() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SyntaxCASTests-\(UUID())")

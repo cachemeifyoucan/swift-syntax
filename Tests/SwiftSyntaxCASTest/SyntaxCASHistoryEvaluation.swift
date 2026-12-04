@@ -39,6 +39,9 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
     var unchangedInterfaces = 0
     var unchangedLeafInterfaces = 0
     var newObjects = 0
+    /// Objects, and bytes of their data, in the new versions.
+    var objects = 0
+    var objectBytes = 0
     var newObjectBytes = 0
     var sourceBytes = 0
     /// Seconds spent parsing, and computing IDs: without text keys, with text
@@ -90,6 +93,10 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
   }
 
   /// `SWIFTSYNTAX_CAS_TEXT_KEY_MINIMUM`, or the default.
+  /// `SWIFTSYNTAX_CAS_POLICY`: `default` or `declarations`.
+  static let policy: SyntaxCASPolicy =
+    ProcessInfo.processInfo.environment["SWIFTSYNTAX_CAS_POLICY"] == "declarations" ? .declarations : .default
+
   static let textKeyMinimumLength =
     ProcessInfo.processInfo.environment["SWIFTSYNTAX_CAS_TEXT_KEY_MINIMUM"].flatMap(Int.init) ?? 512
 
@@ -128,6 +135,8 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
       of the exact changes are formatting or comments only.
       - New objects per modified file: \(String(format: "%.1f", Double(totals.newObjects) / Double(max(totals.files, 1)))), \
       \(String(format: "%.1f KiB", Double(totals.newObjectBytes) / Double(max(totals.files, 1)) / 1024)) of data.
+      - Objects per file: \(String(format: "%.0f", Double(totals.objects) / Double(max(totals.files, 1)))), \
+      \(String(format: "%.1f", Double(totals.objectBytes) / Double(max(totals.sourceBytes, 1)))) bytes of data per byte of source.
       - Parsing took \(String(format: "%.1f", totals.parseTime * 1000)) ms for \
       \(String(format: "%.1f", Double(totals.sourceBytes) / 1024 / 1024)) MiB.
       - Text keys: \(totals.checked) declaration IDs checked against a full encoding, \(totals.mismatches) \
@@ -152,7 +161,7 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
 
     // The previous build stored the old version in the cache.
     let (oldTree, oldParseTime) = time { Parser.parse(source: old) }
-    let previous = SyntaxCAS(store: cache, textKeyMinimumLength: Self.textKeyMinimumLength)
+    let previous = SyntaxCAS(store: cache, policy: Self.policy, textKeyMinimumLength: Self.textKeyMinimumLength)
     try previous.store(oldTree, source: old)
 
     let (newTree, parseTime) = time { Parser.parse(source: new) }
@@ -161,16 +170,22 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
     // This build: a new process, so nothing is memoized.
     totals.unchangedParseTime += oldParseTime
     totals.unchangedTime += try time {
-      try SyntaxCAS(store: cache, textKeyMinimumLength: Self.textKeyMinimumLength).store(oldTree, source: old)
+      try SyntaxCAS(store: cache, policy: Self.policy, textKeyMinimumLength: Self.textKeyMinimumLength).store(
+        oldTree,
+        source: old
+      )
     }.1
-    let current = SyntaxCAS(store: cache, textKeyMinimumLength: Self.textKeyMinimumLength)
+    let current = SyntaxCAS(store: cache, policy: Self.policy, textKeyMinimumLength: Self.textKeyMinimumLength)
     let (newID, warmTime) = try time { try current.store(newTree, source: new) }
     totals.warmTime += warmTime
     totals.textKeyConflicts += current.statistics.textKeyConflicts
     totals.coldTime += try time {
-      try SyntaxCAS(store: .inMemory(), textKeyMinimumLength: Self.textKeyMinimumLength).store(newTree, source: new)
+      try SyntaxCAS(store: .inMemory(), policy: Self.policy, textKeyMinimumLength: Self.textKeyMinimumLength).store(
+        newTree,
+        source: new
+      )
     }.1
-    let full = SyntaxCAS(store: .inMemory())
+    let full = SyntaxCAS(store: .inMemory(), policy: Self.policy)
     totals.fullTime += try time { try full.store(newTree) }.1
 
     let ignoringTrivia = SyntaxCAS(store: ignoringTriviaStore, policy: .ignoringTrivia)
@@ -205,6 +220,12 @@ final class SyntaxCASHistoryEvaluation: XCTestCase {
       }
     }
     XCTAssertEqual(newID, full.id(of: newTree))
+
+    let objectIDs = try current.objectIDs(of: newID)
+    totals.objects += objectIDs.count
+    for id in objectIDs {
+      totals.objectBytes += try XCTUnwrap(try cache.load(XCTUnwrap(cache.ref(for: id)))).dataCount
+    }
 
     // What the edit adds to the shared cache.
     let oldID = try XCTUnwrap(previous.id(of: oldTree))
