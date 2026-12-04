@@ -98,7 +98,12 @@ public class RawSyntaxArena {
 
   /// Allocates a buffer of `UInt8` with the given count, then returns the
   /// uninitialized memory range as a `UnsafeMutableBufferPointer<UInt8>`.
-  func allocateTextBuffer(count: Int) -> UnsafeMutableBufferPointer<UInt8> {
+  ///
+  /// Unlike ``intern(_:)-(SyntaxText)``, this doesn't first check whether the
+  /// text is already in the arena, which costs time proportional to the
+  /// arena's size.
+  @_spi(RawSyntax)
+  public func allocateTextBuffer(count: Int) -> UnsafeMutableBufferPointer<UInt8> {
     return allocator.allocate(UInt8.self, count: count)
   }
 
