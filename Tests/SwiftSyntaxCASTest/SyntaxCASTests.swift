@@ -110,6 +110,38 @@ final class SyntaxCASTests: XCTestCase {
     XCTAssertGreaterThan(all.count, 100)
   }
 
+  func testSubtreeIDs() throws {
+    let cas = SyntaxCAS(store: .inMemory())
+    let first = Parser.parse(source: "struct A {\n  func f() {}\n  func g() {}\n}\n")
+    let second = Parser.parse(source: "struct B {\n  func f() {}\n  func h() {}\n}\n")
+    try cas.store(first)
+    try cas.store(second)
+    func members(_ file: SourceFileSyntax) -> [MemberBlockItemSyntax] {
+      Array(file.statements.first!.item.cast(StructDeclSyntax.self).memberBlock.members)
+    }
+    let f1 = try XCTUnwrap(cas.id(of: members(first)[0]))
+    let f2 = try XCTUnwrap(cas.id(of: members(second)[0]))
+    XCTAssertEqual(f1, f2)  // The same function, in another type and file.
+    XCTAssertNotEqual(cas.id(of: members(first)[1]), cas.id(of: members(second)[1]))
+    XCTAssertNil(cas.id(of: members(first)[0].decl))  // Not an object: inline in its item.
+  }
+
+  func testIgnoringTrivia() throws {
+    let cas = SyntaxCAS(store: .inMemory(), policy: .ignoringTrivia)
+    let a = try cas.store(Parser.parse(source: "func f(x: Int) { return x }  // A\n"))
+    let b = try cas.store(Parser.parse(source: "/// Docs.\nfunc f(x:Int){\n  return x\n}\n"))
+    let c = try cas.store(Parser.parse(source: "func f(y: Int) { return y }\n"))
+    XCTAssertEqual(a, b)
+    XCTAssertNotEqual(a, c)
+    XCTAssertEqual(try cas.load(a).description, "funcf(x:Int){returnx}")
+    // Exact IDs see the difference.
+    let exact = SyntaxCAS(store: cas.store)
+    XCTAssertNotEqual(
+      try exact.store(Parser.parse(source: "func f() {}\n")),
+      try exact.store(Parser.parse(source: "func f() { }\n"))
+    )
+  }
+
   func testPersistence() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SyntaxCASTests-\(UUID())")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
