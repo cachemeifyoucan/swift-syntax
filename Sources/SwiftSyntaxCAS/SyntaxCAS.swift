@@ -27,13 +27,26 @@ public struct SyntaxCASPolicy: Sendable, Hashable {
   /// The kinds of the nodes stored as objects.
   public var objectKinds: Set<SyntaxKind>
 
-  public init(objectKinds: Set<SyntaxKind>) {
+  /// Whether to leave trivia (whitespace and comments) out of the encoding.
+  ///
+  /// IDs then change only when tokens do: reformatting or editing comments
+  /// keeps every ID. Trees load without trivia, so they don't round-trip.
+  public var ignoresTrivia: Bool
+
+  public init(objectKinds: Set<SyntaxKind>, ignoresTrivia: Bool = false) {
     self.objectKinds = objectKinds
+    self.ignoresTrivia = ignoresTrivia
   }
 
   /// Source files, and each statement, declaration, or member at block level:
   /// the granularity at which code is usually cached and changed.
   public static let `default` = SyntaxCASPolicy(objectKinds: [.sourceFile, .codeBlockItem, .memberBlockItem])
+
+  /// The default object kinds, ignoring trivia: IDs of syntactic structure.
+  public static let ignoringTrivia = SyntaxCASPolicy(
+    objectKinds: SyntaxCASPolicy.default.objectKinds,
+    ignoresTrivia: true
+  )
 }
 
 /// Stores syntax trees in a content-addressable store, and loads them back.
@@ -142,8 +155,8 @@ public final class SyntaxCAS {
       if let token = raw.tokenView {
         let kind = token.rawKind
         let text = token.rawText
-        let leading = token.leadingRawTriviaPieces
-        let trailing = token.trailingRawTriviaPieces
+        let leading = cas.policy.ignoresTrivia ? [] : token.leadingRawTriviaPieces
+        let trailing = cas.policy.ignoresTrivia ? [] : token.trailingRawTriviaPieces
         let diagnostic = token.tokenDiagnostic
         let isDefaultText = kind.defaultText.map { $0 == text } ?? false
         var tag = Tag.token
@@ -189,6 +202,20 @@ public final class SyntaxCAS {
       guard overflows(raw) else { return false }
       return !raw.layoutView!.children.contains { $0.map(overflows) ?? false }
     }
+  }
+
+  /// The ID of the object `node` was stored as, by this `SyntaxCAS`: for a
+  /// node the policy stores as an object (or the root), once a tree
+  /// containing it was stored. `nil` otherwise.
+  ///
+  /// This is how to get the ID of a subtree, such as a function:
+  ///
+  /// ```swift
+  /// try cas.store(file)
+  /// let id = cas.id(of: memberBlockItem)
+  /// ```
+  public func id(of node: some SyntaxProtocol) -> CASID? {
+    objects[node.raw.id].map { store.id(of: $0) }
   }
 
   // MARK: Loading
@@ -383,6 +410,9 @@ public final class SyntaxCAS {
             throw malformed("text of a \(kind) token isn't its default text, or isn't omitted")
           }
         }
+        if cas.policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
+          throw malformed("a token has trivia, but the policy ignores trivia")
+        }
         let leading = tag & Tag.hasLeadingTrivia != 0 ? try trivia() : []
         let trailing = tag & Tag.hasTrailingTrivia != 0 ? try trivia() : []
         var diagnostic: TokenDiagnostic?
@@ -494,6 +524,7 @@ public final class SyntaxCAS {
       token-kinds \(tokenKinds.joined(separator: ","))
       token-diagnostic-kinds \(allTokenDiagnosticKinds.map { "\($0)" }.joined(separator: ","))
       object-kinds \(policy.objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
+      trivia \(policy.ignoresTrivia ? "ignored" : "included")
 
       """
     return Array(text.utf8)
