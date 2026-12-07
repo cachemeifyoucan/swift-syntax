@@ -296,6 +296,7 @@ syntax 292 yieldStmt 19a2376575c5d8f4
 syntax 293 yieldedExpressionList 23c7e7d6d1179073
 syntax 294 yieldedExpression c1207ea0e1d93575
 syntax 295 yieldedExpressionsClause dc8a5496e3179e75
+syntax 296 yieldType d2e0f6939436aa9c
 token 0 arrow -
 token 1 atSign -
 token 2 backslash -
