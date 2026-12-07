@@ -4,7 +4,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if CAS
 @_spi(Compiler) @_spi(ExperimentalLanguageFeatures) @_spi(RawSyntax) import SwiftSyntax
 
 /// Every `SyntaxKind`, in declaration order: an enum's tag is its position here.
@@ -814,4 +813,3 @@ let tokenDiagnosticKindsByNumber: [TokenDiagnostic.Kind?] = [
   .unprintableAsciiCharacter,
   .unterminatedBlockComment,
 ]
-#endif

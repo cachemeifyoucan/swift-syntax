@@ -323,5 +323,71 @@ final class SyntaxCASTests: XCTestCase {
     let other = store.id(of: try store.store(data: Array("not syntax".utf8)))
     XCTAssertThrowsError(try SyntaxCAS(store: store).load(other))
   }
+
+  func testPolicyFromSchema() throws {
+    for policy in [SyntaxCASPolicy.default, .declarations, .ignoringTrivia] {
+      XCTAssertEqual(SyntaxCASPolicy(schema: policy.schema), policy)
+    }
+    var schema = SyntaxCASPolicy.default.schema
+    schema.append(UInt8(ascii: "\n"))
+    XCTAssertNil(SyntaxCASPolicy(schema: schema))
+    XCTAssertNil(SyntaxCASPolicy(schema: Array("swiftsyntax.cas.v2\n".utf8)))
+  }
+
+  /// Objects copied out of a CAS into a dictionary: the loader needs no
+  /// CASKit store.
+  struct DictionarySource: SyntaxObjectSource {
+    final class Object: SyntaxObject {
+      let unsafeData: UnsafeRawBufferPointer
+      let refs: [CASID]
+      init(data: [UInt8], refs: [CASID]) {
+        let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: data.count, alignment: 1)
+        copy.copyMemory(from: UnsafeRawBufferPointer(start: data, count: data.count))
+        self.unsafeData = UnsafeRawBufferPointer(copy)
+        self.refs = refs
+      }
+      deinit { unsafeData.deallocate() }
+      var refCount: Int { refs.count }
+      func ref(at index: Int) -> CASID { refs[index] }
+    }
+    struct Failure: Error {
+      let message: String
+    }
+    var objects: [CASID: Object] = [:]
+
+    init(copying root: CASID, from store: CASStore) throws {
+      var pending = [root]
+      while let id = pending.popLast() {
+        guard objects[id] == nil, let ref = store.ref(for: id), let object = try store.load(ref) else { continue }
+        let refs = object.refs.map { store.id(of: $0) }
+        objects[id] = Object(data: object.data, refs: refs)
+        pending.append(contentsOf: refs)
+      }
+    }
+
+    func object(_ ref: CASID) throws(Failure) -> Object {
+      guard let object = objects[ref] else { throw Failure(message: "missing \(ref)") }
+      return object
+    }
+    func malformed(_ reason: String, at ref: CASID) -> Failure { Failure(message: reason) }
+    func schemaMismatch(at ref: CASID) -> Failure { Failure(message: "schema") }
+  }
+
+  func testLoaderReadsAnySource() throws {
+    let source = try String(contentsOf: Self.swiftFiles(in: "SwiftParser")[0], encoding: .utf8)
+    for policy in [SyntaxCASPolicy.default, .declarations] {
+      let cas = SyntaxCAS(store: .inMemory(), policy: policy)
+      let id = try cas.store(Parser.parse(source: source))
+      let objects = try DictionarySource(copying: id, from: cas.store)
+      // The policy is read from the root's schema.
+      let loader = try SyntaxTreeLoader(source: objects, policyOf: id)
+      XCTAssertEqual(loader.policy, policy)
+      let tree = try loader.load(id)
+      XCTAssertEqual(tree.description, source)
+      XCTAssertEqual(loader.loadedObjects, try cas.objectIDs(of: id).count)
+      // Equal trees: storing the loaded one gives the same ID.
+      XCTAssertEqual(try SyntaxCAS(store: cas.store, policy: policy).store(tree), id)
+    }
+  }
 }
 #endif

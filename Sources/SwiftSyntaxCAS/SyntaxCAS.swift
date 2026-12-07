@@ -15,67 +15,6 @@ import CASKit
 import Synchronization
 @_spi(Compiler) @_spi(ExperimentalLanguageFeatures) @_spi(RawSyntax) import SwiftSyntax
 
-/// Which syntax nodes are stored as CAS objects of their own.
-///
-/// Every other node is encoded inline in the object of its closest ancestor
-/// that is one. Objects are the units of sharing and change: two equal
-/// subtrees that are objects are stored once, have the same ID, and an edit
-/// rewrites only the objects on the path to it.
-///
-/// The policy is part of the encoding, so it is recorded in the schema
-/// object: trees stored with different policies have different IDs.
-public struct SyntaxCASPolicy: Sendable, Hashable {
-  /// The kinds of the nodes stored as objects.
-  public var objectKinds: Set<SyntaxKind>
-
-  /// Whether to leave trivia (whitespace and comments) out of the encoding.
-  ///
-  /// IDs then change only when tokens do: reformatting or editing comments
-  /// keeps every ID. Trees load without trivia, so they don't round-trip.
-  public var ignoresTrivia: Bool
-
-  /// Whether each body (of a function, initializer, deinitializer, or
-  /// accessor, or a computed property's getter) is an object of its own,
-  /// so that it has an ID, and changing it rewrites only it.
-  public var bodiesAreObjects: Bool
-
-  /// Whether nodes inside bodies can be objects. If not, a body is encoded
-  /// whole, in its own object or its declaration's: cheaper to store, but
-  /// equal statements in different bodies aren't shared.
-  public var objectsInBodies: Bool
-
-  public init(
-    objectKinds: Set<SyntaxKind>,
-    ignoresTrivia: Bool = false,
-    bodiesAreObjects: Bool = false,
-    objectsInBodies: Bool = true
-  ) {
-    self.objectKinds = objectKinds
-    self.ignoresTrivia = ignoresTrivia
-    self.bodiesAreObjects = bodiesAreObjects
-    self.objectsInBodies = objectsInBodies
-  }
-
-  /// Source files, and each statement, declaration, or member at block level:
-  /// the granularity at which code is usually cached and changed.
-  public static let `default` = SyntaxCASPolicy(objectKinds: [.sourceFile, .codeBlockItem, .memberBlockItem])
-
-  /// Objects at the granularity of declarations: files, their top-level
-  /// items, members, and each body as a whole. Cheaper than the default for
-  /// a cache of declarations, which doesn't use objects inside bodies.
-  public static let declarations = SyntaxCASPolicy(
-    objectKinds: SyntaxCASPolicy.default.objectKinds,
-    bodiesAreObjects: true,
-    objectsInBodies: false
-  )
-
-  /// The default object kinds, ignoring trivia: IDs of syntactic structure.
-  public static let ignoringTrivia = SyntaxCASPolicy(
-    objectKinds: SyntaxCASPolicy.default.objectKinds,
-    ignoresTrivia: true
-  )
-}
-
 /// Stores syntax trees in a content-addressable store, and loads them back.
 ///
 /// ```swift
@@ -121,15 +60,13 @@ public final class SyntaxCAS {
   private var sourceTexts: [SourceText] = []
   /// The interface ID of each object computed.
   private var interfaces: [ObjectRef: CASID] = [:]
-  /// The node of each object loaded, and the arenas they live in.
-  private var nodes: [ObjectRef: RawSyntax] = [:]
-  private var loadedArenas: [RawSyntaxArena] = []
+  /// Loads trees, and keeps the node of each object loaded.
+  private lazy var loader = SyntaxTreeLoader(source: Objects(store: store), policy: policy)
 
   /// `policy.objectKinds`, by kind index.
   fileprivate let isObjectKind: [Bool]
 
   private var schemaRef: ObjectRef?
-  private var verifiedSchemas: Set<ObjectRef> = []
   private let schemaBytes: [UInt8]
   /// The start of every text key and interface key, and the first ref of
   /// every interface: they depend on the format and the policy.
@@ -185,7 +122,7 @@ public final class SyntaxCAS {
       if let configuration = cache.withLock({ $0[key] }) {
         return configuration
       }
-      let schemaBytes = SyntaxCAS.schemaBytes(policy)
+      let schemaBytes = policy.schema
       let interfaceKeyPrefix = Array("swiftsyntax.cas.interface.v1\n".utf8) + BLAKE3.hash(schemaBytes)
       let configuration = Configuration(
         schemaBytes: schemaBytes,
@@ -626,10 +563,8 @@ public final class SyntaxCAS {
     guard let ref = store.ref(for: id) else {
       throw .objectNotFound(id)
     }
-    let arena = RawSyntaxArena()
-    loadedArenas.append(arena)
-    let raw = try node(ofObject: ref, arena: arena)
-    return Syntax(raw: raw, rawNodeArena: raw.arena)
+    defer { statistics.loadedObjects = loader.loadedObjects }
+    return try loader.load(ref)
   }
 
   /// Loads the tree stored with ID `id`, which must be a `Node`.
@@ -639,251 +574,6 @@ public final class SyntaxCAS {
       throw .typeMismatch(expected: "\(Node.self)", found: "\(syntax.kind)", path: "root")
     }
     return node
-  }
-
-  private func node(
-    ofObject ref: ObjectRef,
-    arena: RawSyntaxArena,
-    parent: SyntaxKind? = nil,
-    insideBody: Bool = false
-  ) throws(CASKitError) -> RawSyntax {
-    if let raw = nodes[ref] {
-      return raw
-    }
-    let object: CASObject?
-    do {
-      object = try store.load(ref)
-    } catch {
-      throw .cas(error)
-    }
-    guard let object else {
-      throw .contentMissing(store.id(of: ref))
-    }
-    let path = "\(store.id(of: ref))"
-    guard object.refCount >= 1 else {
-      throw .malformed("object has no schema", path: path)
-    }
-    try checkSchema(object.ref(at: 0), path: path)
-    var decoder = Decoder(cas: self, object: object, arena: arena, path: path)
-    let raw = try decoder.node(isRoot: true, parent: parent, insideBody: insideBody)
-    guard decoder.offset == object.dataCount, decoder.nextRef == object.refCount else {
-      throw .malformed("trailing bytes or refs", path: path)
-    }
-    nodes[ref] = raw
-    statistics.loadedObjects += 1
-    return raw
-  }
-
-  private struct Decoder {
-    let cas: SyntaxCAS
-    let object: CASObject
-    let arena: RawSyntaxArena
-    let path: String
-    var offset = 0
-    var nextRef = 1
-    /// The object's data, copied into the arena once: texts are slices of it.
-    /// (Interning each text separately costs time proportional to the
-    /// arena's size, per text.)
-    let interned: UnsafePointer<UInt8>?
-
-    init(cas: SyntaxCAS, object: CASObject, arena: RawSyntaxArena, path: String) {
-      self.cas = cas
-      self.object = object
-      self.arena = arena
-      self.path = path
-      let data = object.unsafeData
-      if data.isEmpty {
-        interned = nil
-      } else {
-        let buffer = arena.allocateTextBuffer(count: data.count)
-        _ = buffer.initialize(from: data)
-        interned = UnsafePointer(buffer.baseAddress)
-      }
-    }
-
-    func malformed(_ reason: String) -> CASKitError {
-      .malformed(reason, path: path)
-    }
-
-    mutating func byte() throws(CASKitError) -> UInt8 {
-      guard offset < object.dataCount else {
-        throw malformed("unexpected end of data")
-      }
-      defer { offset += 1 }
-      return object.unsafeData[offset]
-    }
-
-    mutating func varint() throws(CASKitError) -> Int {
-      var value = 0
-      var shift = 0
-      while true {
-        let byte = try byte()
-        guard shift < 63 else {
-          throw malformed("varint is too long")
-        }
-        value |= Int(byte & 0x7F) << shift
-        if byte & 0x80 == 0 {
-          // Canonical: no trailing zero groups.
-          guard byte != 0 || shift == 0 else {
-            throw malformed("varint is not minimal")
-          }
-          return value
-        }
-        shift += 7
-      }
-    }
-
-    mutating func text() throws(CASKitError) -> SyntaxText {
-      let count = try varint()
-      guard count <= object.dataCount - offset else {
-        throw malformed("text is out of bounds")
-      }
-      defer { offset += count }
-      return count == 0 ? SyntaxText() : SyntaxText(baseAddress: interned! + offset, count: count)
-    }
-
-    mutating func trivia() throws(CASKitError) -> [RawTriviaPiece] {
-      let count = try varint()
-      guard count > 0, count <= object.dataCount - offset else {
-        throw malformed("trivia count \(count) is empty or out of bounds")
-      }
-      var pieces: [RawTriviaPiece] = []
-      pieces.reserveCapacity(count)
-      for _ in 0..<count {
-        pieces.append(try triviaPiece())
-      }
-      return pieces
-    }
-
-    mutating func triviaPiece() throws(CASKitError) -> RawTriviaPiece {
-      switch try byte() {
-      case 0: return .backslashes(try varint())
-      case 1: return .blockComment(try text())
-      case 2: return .carriageReturns(try varint())
-      case 3: return .carriageReturnLineFeeds(try varint())
-      case 4: return .docBlockComment(try text())
-      case 5: return .docLineComment(try text())
-      case 6: return .formfeeds(try varint())
-      case 7: return .lineComment(try text())
-      case 8: return .newlines(try varint())
-      case 9: return .pounds(try varint())
-      case 10: return .spaces(try varint())
-      case 11: return .tabs(try varint())
-      case 12: return .unexpectedText(try text())
-      case 13: return .verticalTabs(try varint())
-      case let kind: throw malformed("unknown trivia kind \(kind)")
-      }
-    }
-
-    mutating func node(isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) throws(CASKitError) -> RawSyntax {
-      let tag = try byte()
-      switch tag & Tag.kindMask {
-      case Tag.ref where !isRoot && tag == Tag.ref:
-        guard nextRef < object.refCount else {
-          throw malformed("more ref slots than refs")
-        }
-        let raw = try cas.node(ofObject: object.ref(at: nextRef), arena: arena, parent: parent, insideBody: insideBody)
-        nextRef += 1
-        guard cas.isObject(raw.kind, parent: parent, insideBody: insideBody) else {
-          throw malformed("a \(raw.kind) is stored as an object, but the policy encodes it inline")
-        }
-        return raw
-
-      case Tag.token where tag & ~Tag.tokenFlags == Tag.token:
-        let tokenNumber = try varint()
-        guard tokenNumber < tokenKindsByNumber.count, let kind = tokenKindsByNumber[tokenNumber] else {
-          throw malformed("token kind \(tokenNumber) isn't known to this version of SwiftSyntax")
-        }
-        guard isRoot || !cas.isObject(.token, parent: parent, insideBody: insideBody) else {
-          throw malformed("a token is encoded inline, but the policy stores it as an object")
-        }
-        let text: SyntaxText
-        if tag & Tag.defaultText != 0 {
-          guard let defaultText = kind.defaultText else {
-            throw malformed("a \(kind) token has no default text")
-          }
-          text = defaultText
-        } else {
-          text = try self.text()
-          // Canonical: default text is always omitted, and other text is only
-          // allowed for kinds without one (or empty, for missing tokens).
-          if kind.defaultText != nil, !text.isEmpty {
-            throw malformed("text of a \(kind) token isn't its default text, or isn't omitted")
-          }
-        }
-        if cas.policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
-          throw malformed("a token has trivia, but the policy ignores trivia")
-        }
-        let leading = tag & Tag.hasLeadingTrivia != 0 ? try trivia() : []
-        let trailing = tag & Tag.hasTrailingTrivia != 0 ? try trivia() : []
-        var diagnostic: TokenDiagnostic?
-        if tag & Tag.hasDiagnostic != 0 {
-          let diagnosticNumber = try varint()
-          guard diagnosticNumber < tokenDiagnosticKindsByNumber.count,
-            let diagnosticKind = tokenDiagnosticKindsByNumber[diagnosticNumber]
-          else {
-            throw malformed("token diagnostic kind \(diagnosticNumber) isn't known to this version of SwiftSyntax")
-          }
-          let byteOffset = try varint()
-          guard byteOffset <= Int(UInt16.max) else {
-            throw malformed("token diagnostic offset is out of range")
-          }
-          diagnostic = TokenDiagnostic(diagnosticKind, byteOffset: UInt16(byteOffset))
-        }
-        return RawSyntax.makeMaterializedToken(
-          kind: kind,
-          text: text,
-          leadingTriviaPieceCount: leading.count,
-          trailingTriviaPieceCount: trailing.count,
-          presence: tag & Tag.missing != 0 ? .missing : .present,
-          tokenDiagnostic: diagnostic,
-          arena: arena,
-          initializingLeadingTriviaWith: { _ = $0.initialize(from: leading) },
-          initializingTrailingTriviaWith: { _ = $0.initialize(from: trailing) }
-        )
-
-      case Tag.layout where tag & ~Tag.overflow == Tag.layout:
-        let kindNumber = try varint()
-        guard kindNumber < syntaxKindsByNumber.count, let kind = syntaxKindsByNumber[kindNumber], kind != .token else {
-          throw malformed(
-            "syntax kind \(kindNumber) isn't known to this version of SwiftSyntax, or has another layout in it"
-          )
-        }
-        guard isRoot || !cas.isObject(kind, parent: parent, insideBody: insideBody) else {
-          throw malformed("a \(kind) is encoded inline, but the policy stores it as an object")
-        }
-        let count = try varint()
-        let bitmapSize = (count + 7) / 8
-        guard bitmapSize <= object.dataCount - offset else {
-          throw malformed("layout child count is out of bounds")
-        }
-        let bitmap = offset
-        offset += bitmapSize
-        if count % 8 != 0, object.unsafeData[bitmap + bitmapSize - 1] >> UInt8(count % 8) != 0 {
-          throw malformed("layout bitmap has bits past its slots")
-        }
-        let childrenInsideBody = SyntaxCAS.childrenInsideBody(kind, parent: parent, insideBody: insideBody)
-        var children: [RawSyntax?] = []
-        children.reserveCapacity(count)
-        for slot in 0..<count {
-          if object.unsafeData[bitmap + slot / 8] & (1 << UInt8(slot % 8)) != 0 {
-            children.append(try node(isRoot: false, parent: kind, insideBody: childrenInsideBody))
-          } else {
-            children.append(nil)
-          }
-        }
-        return RawSyntax.makeLayout(
-          kind: kind,
-          uninitializedCount: count,
-          isMaximumNestingLevelOverflow: tag & Tag.overflow != 0,
-          arena: arena,
-          initializingWith: { _ = $0.initialize(from: children) }
-        )
-
-      default:
-        throw malformed("unexpected tag \(tag)")
-      }
-    }
   }
 
   // MARK: Comparing
@@ -922,31 +612,15 @@ public final class SyntaxCAS {
   /// Whether a node of `kind`, child of a `parent`, inside a body or not, is
   /// stored as an object. Everything that walks objects decides with this.
   fileprivate func isObject(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
-    if insideBody && !policy.objectsInBodies {
-      return false
-    }
-    if Self.isBody(kind, in: parent) {
-      return policy.bodiesAreObjects
-    }
-    return isObjectKind[SyntaxCAS.index(of: kind)]
+    SyntaxEncoding.isObject(kind, parent: parent, insideBody: insideBody, policy: policy, isObjectKind: isObjectKind)
   }
 
-  /// Bodies: of functions, initializers, deinitializers, and accessors, and
-  /// the implicit getter of a computed property or subscript.
   fileprivate static func isBody(_ kind: SyntaxKind, in parent: SyntaxKind?) -> Bool {
-    switch (kind, parent) {
-    case (.codeBlock, .functionDecl), (.codeBlock, .initializerDecl), (.codeBlock, .deinitializerDecl),
-      (.codeBlock, .accessorDecl), (.codeBlockItemList, .accessorBlock):
-      return true
-    default:
-      return false
-    }
+    SyntaxEncoding.isBody(kind, in: parent)
   }
 
-  /// Whether the children of a node of `kind`, child of `parent`, are inside
-  /// a body.
   fileprivate static func childrenInsideBody(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
-    insideBody || isBody(kind, in: parent)
+    SyntaxEncoding.childrenInsideBody(kind, parent: parent, insideBody: insideBody)
   }
 
   /// The parent kind of `node`, and whether it is inside a body.
@@ -995,24 +669,6 @@ public final class SyntaxCAS {
 
   // MARK: Schema
 
-  /// The schema object: what the encoding's numbers mean in this version of
-  /// SwiftSyntax, and which kinds the policy stores as objects.
-  /// The schema object: the format, and the policy. Kinds are stored as
-  /// stable numbers (KindNumbers.txt), so the schema doesn't depend on the
-  /// version of SwiftSyntax, and neither do the IDs of trees whose kinds it
-  /// didn't change.
-  private static func schemaBytes(_ policy: SyntaxCASPolicy) -> [UInt8] {
-    let text = """
-      swiftsyntax.cas.v3
-      object-kinds \(policy.objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
-      trivia \(policy.ignoresTrivia ? "ignored" : "included")
-      bodies \(policy.bodiesAreObjects ? "objects" : "inline")
-      objects-in-bodies \(policy.objectsInBodies ? "yes" : "no")
-
-      """
-    return Array(text.utf8)
-  }
-
   private func schema() throws(CASKitError) -> ObjectRef {
     if let schemaRef {
       return schemaRef
@@ -1020,79 +676,57 @@ public final class SyntaxCAS {
     do {
       let ref = try store.store(data: schemaBytes)
       schemaRef = ref
-      verifiedSchemas.insert(ref)
+      loader.schemaIsVerified(ref)
       return ref
     } catch {
       throw .cas(error)
     }
   }
 
-  private func checkSchema(_ ref: ObjectRef, path: String) throws(CASKitError) {
-    if verifiedSchemas.contains(ref) {
-      return
-    }
-    let object: CASObject?
-    do {
-      object = try store.load(ref)
-    } catch {
-      throw .cas(error)
-    }
-    guard let object, object.unsafeData.elementsEqual(schemaBytes) else {
-      throw .typeMismatch(
-        expected: "a syntax tree stored by this version of SwiftSyntaxCAS, with this policy",
-        found: "an object with another schema",
-        path: path
-      )
-    }
-    verifiedSchemas.insert(ref)
-  }
-
   // MARK: Encoding helpers
 
-  /// The first byte of an encoded node: its kind in the low 2 bits, flags in
-  /// the others.
-  fileprivate enum Tag {
-    static let kindMask: UInt8 = 0b11
-    static let layout: UInt8 = 1
-    static let token: UInt8 = 2
-    static let ref: UInt8 = 3
-    /// In interface encodings only: a body, left out.
-    static let body: UInt8 = ref | (1 << 2)
+  fileprivate typealias Tag = SyntaxEncoding.Tag
 
-    // Layout flags.
-    static let overflow: UInt8 = 1 << 2
-
-    // Token flags.
-    static let missing: UInt8 = 1 << 2
-    static let hasDiagnostic: UInt8 = 1 << 3
-    static let defaultText: UInt8 = 1 << 4
-    static let hasLeadingTrivia: UInt8 = 1 << 5
-    static let hasTrailingTrivia: UInt8 = 1 << 6
-    static let tokenFlags: UInt8 = missing | hasDiagnostic | defaultText | hasLeadingTrivia | hasTrailingTrivia
-  }
-
-  /// The index of `kind` in `allSyntaxKinds`. An enum's tag is its case's
-  /// index in declaration order, which is the table's order; that is checked
-  /// once, and a dictionary is used if it ever doesn't hold.
   fileprivate static func index(of kind: SyntaxKind) -> Int {
-    if tagsAreIndices {
-      return Int(unsafeBitCast(kind, to: UInt16.self))
-    }
-    return syntaxKindIndex[kind]!
+    SyntaxEncoding.index(of: kind)
   }
 
-  private static let tagsAreIndices: Bool =
-    MemoryLayout<SyntaxKind>.size == 2
-    && allSyntaxKinds.enumerated().allSatisfy { Int(unsafeBitCast($1, to: UInt16.self)) == $0 }
+  fileprivate static var diagnosticKindIndex: [TokenDiagnostic.Kind: Int] {
+    SyntaxEncoding.diagnosticKindIndex
+  }
 
-  private static let syntaxKindIndex: [SyntaxKind: Int] = Dictionary(
-    uniqueKeysWithValues: allSyntaxKinds.enumerated().map { ($1, $0) }
-  )
+  /// Reads objects from `store` for the loader.
+  private struct Objects: SyntaxObjectSource {
+    let store: CASStore
 
-  fileprivate static let diagnosticKindIndex: [TokenDiagnostic.Kind: Int] = Dictionary(
-    uniqueKeysWithValues: allTokenDiagnosticKinds.enumerated().map { ($1, $0) }
-  )
+    func object(_ ref: ObjectRef) throws(CASKitError) -> CASObject {
+      let object: CASObject?
+      do {
+        object = try store.load(ref)
+      } catch {
+        throw .cas(error)
+      }
+      guard let object else {
+        throw .contentMissing(store.id(of: ref))
+      }
+      return object
+    }
+
+    func malformed(_ reason: String, at ref: ObjectRef) -> CASKitError {
+      .malformed(reason, path: "\(store.id(of: ref))")
+    }
+
+    func schemaMismatch(at ref: ObjectRef) -> CASKitError {
+      .typeMismatch(
+        expected: "a syntax tree stored by this version of SwiftSyntaxCAS, with this policy",
+        found: "an object with another schema",
+        path: "\(store.id(of: ref))"
+      )
+    }
+  }
 }
+
+extension CASObject: SyntaxObject {}
 
 private func appendVarint(_ value: Int, _ data: inout [UInt8]) {
   var value = UInt(value)

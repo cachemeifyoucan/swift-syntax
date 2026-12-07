@@ -132,7 +132,6 @@ output = f"""//===--------------------------------------------------------------
 //
 //===----------------------------------------------------------------------===//
 
-#if CAS
 @_spi(Compiler) @_spi(ExperimentalLanguageFeatures) @_spi(RawSyntax) import SwiftSyntax
 
 /// Every `SyntaxKind`, in declaration order: an enum's tag is its position here.
@@ -162,7 +161,6 @@ let tokenDiagnosticKindNumbers: [Int] = {numbers_literal(diagnostic_numbers)}
 
 /// The token diagnostic kind of each stable number.
 let tokenDiagnosticKindsByNumber: [TokenDiagnostic.Kind?] = {by_number(diagnostic_kinds, diagnostic_numbers, "TokenDiagnostic.Kind")}
-#endif
 """
 open(os.path.join(root, "Sources/SwiftSyntaxCAS/KindTables.swift"), "w").write(output)
 print(
