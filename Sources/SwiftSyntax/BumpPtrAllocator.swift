@@ -43,6 +43,12 @@ public final class BumpPtrAllocator {
       end: UnsafeMutableRawPointer
     )?
   private var customSizeSlabs: [Slab]
+
+  /// The slab ``contains(address:)`` found an address in last. Addresses are
+  /// often checked in runs within one slab, as when interning the texts of
+  /// one buffer copied into the arena. Slabs live as long as the allocator.
+  @exclusivity(unchecked)
+  private var lastContainingSlab: Slab?
   @exclusivity(unchecked)
   @usableFromInline
   var _totalBytesAllocated: Int
@@ -172,9 +178,16 @@ public final class BumpPtrAllocator {
     func test(_ slab: Slab) -> Bool {
       UnsafeRawPointer(slab.baseAddress!) <= address && address < UnsafeRawPointer(slab.baseAddress!) + slab.count
     }
+    if let slab = lastContainingSlab, test(slab) {
+      return true
+    }
     // Newest first: an address being checked was usually allocated recently,
     // as when interning text that was just copied into the arena.
-    return slabs.reversed().contains(where: test(_:)) || customSizeSlabs.reversed().contains(where: test(_:))
+    guard let slab = slabs.reversed().first(where: test(_:)) ?? customSizeSlabs.reversed().first(where: test(_:)) else {
+      return false
+    }
+    lastContainingSlab = slab
+    return true
   }
 
   /// Estimated total memory size this allocator itself is consuming.
