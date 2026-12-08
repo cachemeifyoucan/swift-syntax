@@ -156,10 +156,13 @@ public protocol SyntaxObjectSource {
 /// Loads syntax trees, stored as `SyntaxCAS` stores them, from any
 /// ``SyntaxObjectSource``.
 ///
-/// Every object is validated: its schema must be this policy's, and its
-/// encoding canonical, so that equal trees keep equal IDs. The node of every
-/// object loaded is kept, so loading another tree shares the nodes of the
-/// objects the trees have in common.
+/// Every object is checked to be safe to decode: its data in bounds, its
+/// kinds known, its schema this policy's. Validating loads (the default)
+/// also check that the encoding is canonical and follows the policy, so
+/// that equal trees keep equal IDs, which a store needs; a client that
+/// trusts its objects to be what SwiftSyntaxCAS stored, and only reads
+/// them, can skip that. The node of every object loaded is kept, so loading
+/// another tree shares the nodes of the objects the trees have in common.
 ///
 /// A `SyntaxTreeLoader` isn't thread-safe.
 public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
@@ -169,6 +172,8 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
   public let source: Source
   /// The policy the trees were stored with.
   public let policy: SyntaxCASPolicy
+  /// Whether encodings are checked to be canonical, and to follow the policy.
+  public let validates: Bool
   /// The number of objects decoded.
   public private(set) var loadedObjects = 0
 
@@ -181,16 +186,17 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
   private var arenas: [RawSyntaxArena] = []
 
   /// A loader of the trees stored with `policy`.
-  public init(source: Source, policy: SyntaxCASPolicy) {
+  public init(source: Source, policy: SyntaxCASPolicy, validates: Bool = true) {
     self.source = source
     self.policy = policy
+    self.validates = validates
     self.isObjectKind = allSyntaxKinds.map { policy.objectKinds.contains($0) }
     self.schema = policy.schema
   }
 
   /// A loader of the trees stored with the policy of the object `ref`, which
   /// its schema object records.
-  public convenience init(source: Source, policyOf ref: Ref) throws(Source.Failure) {
+  public convenience init(source: Source, policyOf ref: Ref, validates: Bool = true) throws(Source.Failure) {
     let object = try source.object(ref)
     guard object.refCount >= 1 else {
       throw source.malformed("object has no schema", at: ref)
@@ -199,7 +205,7 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
     guard let policy = SyntaxCASPolicy(schema: try source.object(schemaRef).unsafeData) else {
       throw source.schemaMismatch(at: ref)
     }
-    self.init(source: source, policy: policy)
+    self.init(source: source, policy: policy, validates: validates)
     verifiedSchemas.insert(schemaRef)
   }
 
@@ -239,7 +245,8 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
       refCount: object.refCount,
       arena: arena,
       policy: policy,
-      isObjectKind: isObjectKind
+      isObjectKind: isObjectKind,
+      validates: validates
     ) { index, parent, insideBody in
       do throws(Source.Failure) {
         return try self.node(ofObject: object.ref(at: index), arena: arena, parent: parent, insideBody: insideBody)
@@ -251,7 +258,7 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
     let raw: RawSyntax
     do throws(ObjectDecoder.Failure) {
       raw = try decoder.node(isRoot: true, parent: parent, insideBody: insideBody)
-      guard decoder.offset == object.unsafeData.count, decoder.nextRef == object.refCount else {
+      guard !validates || (decoder.offset == object.unsafeData.count && decoder.nextRef == object.refCount) else {
         throw .malformed("trailing bytes or refs")
       }
     } catch {
@@ -293,11 +300,18 @@ private struct ObjectDecoder {
   let arena: RawSyntaxArena
   let policy: SyntaxCASPolicy
   let isObjectKind: [Bool]
+  /// Whether to check that the encoding is canonical and follows the policy.
+  let validates: Bool
   /// The node of the reference at an index, as a child of a parent kind,
   /// inside a body or not; `nil` if it can't be loaded.
   let resolve: (Int, SyntaxKind?, Bool) -> RawSyntax?
   var offset = 0
   var nextRef = 1
+  /// The trivia of the token being decoded, and the children of the layouts
+  /// being decoded (each layout's above its parent's), reused to avoid
+  /// allocating arrays for every node.
+  var triviaScratch: [RawTriviaPiece] = []
+  var childStack: [RawSyntax?] = []
   /// The object's data, copied into the arena once: texts are slices of it.
   /// (Interning each text separately costs time proportional to the
   /// arena's size, per text.)
@@ -309,6 +323,7 @@ private struct ObjectDecoder {
     arena: RawSyntaxArena,
     policy: SyntaxCASPolicy,
     isObjectKind: [Bool],
+    validates: Bool,
     resolve: @escaping (Int, SyntaxKind?, Bool) -> RawSyntax?
   ) {
     self.data = data
@@ -316,6 +331,7 @@ private struct ObjectDecoder {
     self.arena = arena
     self.policy = policy
     self.isObjectKind = isObjectKind
+    self.validates = validates
     self.resolve = resolve
     if data.isEmpty {
       interned = nil
@@ -353,7 +369,7 @@ private struct ObjectDecoder {
       value |= Int(byte & 0x7F) << shift
       if byte & 0x80 == 0 {
         // Canonical: no trailing zero groups.
-        guard byte != 0 || shift == 0 else {
+        guard byte != 0 || shift == 0 || !validates else {
           throw malformed("varint is not minimal")
         }
         return value
@@ -371,17 +387,16 @@ private struct ObjectDecoder {
     return count == 0 ? SyntaxText() : SyntaxText(baseAddress: interned! + offset, count: count)
   }
 
-  mutating func trivia() throws(Failure) -> [RawTriviaPiece] {
+  /// Decodes trivia onto `triviaScratch`; returns the number of pieces.
+  mutating func trivia() throws(Failure) -> Int {
     let count = try varint()
     guard count > 0, count <= data.count - offset else {
       throw malformed("trivia count \(count) is empty or out of bounds")
     }
-    var pieces: [RawTriviaPiece] = []
-    pieces.reserveCapacity(count)
     for _ in 0..<count {
-      pieces.append(try triviaPiece())
+      triviaScratch.append(try triviaPiece())
     }
-    return pieces
+    return count
   }
 
   mutating func triviaPiece() throws(Failure) -> RawTriviaPiece {
@@ -415,7 +430,7 @@ private struct ObjectDecoder {
         throw .reference
       }
       nextRef += 1
-      guard isObject(raw.kind, parent: parent, insideBody: insideBody) else {
+      guard !validates || isObject(raw.kind, parent: parent, insideBody: insideBody) else {
         throw malformed("a \(raw.kind) is stored as an object, but the policy encodes it inline")
       }
       return raw
@@ -425,7 +440,7 @@ private struct ObjectDecoder {
       guard tokenNumber < tokenKindsByNumber.count, let kind = tokenKindsByNumber[tokenNumber] else {
         throw malformed("token kind \(tokenNumber) isn't known to this version of SwiftSyntax")
       }
-      guard isRoot || !isObject(.token, parent: parent, insideBody: insideBody) else {
+      guard isRoot || !validates || !isObject(.token, parent: parent, insideBody: insideBody) else {
         throw malformed("a token is encoded inline, but the policy stores it as an object")
       }
       let text: SyntaxText
@@ -438,15 +453,16 @@ private struct ObjectDecoder {
         text = try self.text()
         // Canonical: default text is always omitted, and other text is only
         // allowed for kinds without one (or empty, for missing tokens).
-        if kind.defaultText != nil, !text.isEmpty {
+        if validates, kind.defaultText != nil, !text.isEmpty {
           throw malformed("text of a \(kind) token isn't its default text, or isn't omitted")
         }
       }
-      if policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
+      if validates, policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
         throw malformed("a token has trivia, but the policy ignores trivia")
       }
-      let leading = tag & Tag.hasLeadingTrivia != 0 ? try trivia() : []
-      let trailing = tag & Tag.hasTrailingTrivia != 0 ? try trivia() : []
+      triviaScratch.removeAll(keepingCapacity: true)
+      let leadingCount = tag & Tag.hasLeadingTrivia != 0 ? try trivia() : 0
+      let trailingCount = tag & Tag.hasTrailingTrivia != 0 ? try trivia() : 0
       var diagnostic: TokenDiagnostic?
       if tag & Tag.hasDiagnostic != 0 {
         let diagnosticNumber = try varint()
@@ -464,13 +480,13 @@ private struct ObjectDecoder {
       return RawSyntax.makeMaterializedToken(
         kind: kind,
         text: text,
-        leadingTriviaPieceCount: leading.count,
-        trailingTriviaPieceCount: trailing.count,
+        leadingTriviaPieceCount: leadingCount,
+        trailingTriviaPieceCount: trailingCount,
         presence: tag & Tag.missing != 0 ? .missing : .present,
         tokenDiagnostic: diagnostic,
         arena: arena,
-        initializingLeadingTriviaWith: { _ = $0.initialize(from: leading) },
-        initializingTrailingTriviaWith: { _ = $0.initialize(from: trailing) }
+        initializingLeadingTriviaWith: { _ = $0.initialize(from: triviaScratch[..<leadingCount]) },
+        initializingTrailingTriviaWith: { _ = $0.initialize(from: triviaScratch[leadingCount...]) }
       )
 
     case Tag.layout where tag & ~Tag.overflow == Tag.layout:
@@ -480,7 +496,7 @@ private struct ObjectDecoder {
           "syntax kind \(kindNumber) isn't known to this version of SwiftSyntax, or has another layout in it"
         )
       }
-      guard isRoot || !isObject(kind, parent: parent, insideBody: insideBody) else {
+      guard isRoot || !validates || !isObject(kind, parent: parent, insideBody: insideBody) else {
         throw malformed("a \(kind) is encoded inline, but the policy stores it as an object")
       }
       let count = try varint()
@@ -490,25 +506,28 @@ private struct ObjectDecoder {
       }
       let bitmap = offset
       offset += bitmapSize
-      if count % 8 != 0, data[bitmap + bitmapSize - 1] >> UInt8(count % 8) != 0 {
+      if validates, count % 8 != 0, data[bitmap + bitmapSize - 1] >> UInt8(count % 8) != 0 {
         throw malformed("layout bitmap has bits past its slots")
       }
-      let childrenInsideBody = SyntaxEncoding.childrenInsideBody(kind, parent: parent, insideBody: insideBody)
-      var children: [RawSyntax?] = []
-      children.reserveCapacity(count)
+      // Only the policy checks need to know whether a node is in a body.
+      let childrenInsideBody =
+        validates && SyntaxEncoding.childrenInsideBody(kind, parent: parent, insideBody: insideBody)
+      let base = childStack.count
       for slot in 0..<count {
         if data[bitmap + slot / 8] & (1 << UInt8(slot % 8)) != 0 {
-          children.append(try node(isRoot: false, parent: kind, insideBody: childrenInsideBody))
+          let child = try node(isRoot: false, parent: kind, insideBody: childrenInsideBody)
+          childStack.append(child)
         } else {
-          children.append(nil)
+          childStack.append(nil)
         }
       }
+      defer { childStack.removeSubrange(base...) }
       return RawSyntax.makeLayout(
         kind: kind,
         uninitializedCount: count,
         isMaximumNestingLevelOverflow: tag & Tag.overflow != 0,
         arena: arena,
-        initializingWith: { _ = $0.initialize(from: children) }
+        initializingWith: { _ = $0.initialize(from: childStack[base...]) }
       )
 
     default:

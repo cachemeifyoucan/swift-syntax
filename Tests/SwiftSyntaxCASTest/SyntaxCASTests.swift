@@ -387,7 +387,30 @@ final class SyntaxCASTests: XCTestCase {
       XCTAssertEqual(loader.loadedObjects, try cas.objectIDs(of: id).count)
       // Equal trees: storing the loaded one gives the same ID.
       XCTAssertEqual(try SyntaxCAS(store: cas.store, policy: policy).store(tree), id)
+      // Trusting the encoding gives the same tree.
+      let trusted = try SyntaxTreeLoader(source: objects, policyOf: id, validates: false).load(id)
+      XCTAssertEqual(try SyntaxCAS(store: cas.store, policy: policy).store(trusted), id)
     }
+  }
+
+  func testTrustingLoadSkipsCanonicalChecks() throws {
+    let cas = SyntaxCAS(store: .inMemory())
+    let id = try cas.store(Parser.parse(source: "let x = 1\n"))
+    var objects = try DictionarySource(copying: id, from: cas.store)
+    // The root's encoding, with its first varint (the kind) not minimal:
+    // the same tree, but not the canonical encoding of it.
+    let root = objects.objects[id]!
+    var data = Array(root.unsafeData)
+    // After the tag byte: the kind's last byte gets a continuation, then a
+    // zero group.
+    var last = 1
+    while data[last] & 0x80 != 0 { last += 1 }
+    data[last] |= 0x80
+    data.insert(0x00, at: last + 1)
+    objects.objects[id] = DictionarySource.Object(data: data, refs: root.refs)
+    XCTAssertThrowsError(try SyntaxTreeLoader(source: objects, policyOf: id).load(id))
+    let tree = try SyntaxTreeLoader(source: objects, policyOf: id, validates: false).load(id)
+    XCTAssertEqual(tree.description, "let x = 1\n")
   }
 }
 #endif
