@@ -103,6 +103,36 @@ final class SyntaxCASBenchmark: XCTestCase {
     let editObjects = cas.statistics.storedObjects - objectsBefore
     let (_, reparseTime) = time { Parser.parse(source: edited.description) }
 
+    // Text keys (`store(_:source:)`): a subtree is keyed by a hash of its text
+    // first, so a build finds what it stored before without encoding it.
+    // Each phase is a new SyntaxCAS, as a new build process is, over one
+    // store, as a persistent cache is; every tree is freshly parsed.
+    let keyed = CASStore.inMemory()
+    let (_, keyedColdTime) = try time {
+      let fresh = SyntaxCAS(store: keyed)
+      for (tree, source) in zip(trees, sources) { _ = try fresh.store(tree, source: source) }
+    }
+    let reparsed = sources.map { Parser.parse(source: $0) }
+    let (_, keyedWarmTime) = try time {
+      let fresh = SyntaxCAS(store: keyed)
+      for (tree, source) in zip(reparsed, sources) { _ = try fresh.store(tree, source: source) }
+    }
+    let editedSource = edited.description
+    let editedTree = Parser.parse(source: editedSource)
+    var withEdit = Array(zip(reparsed, sources))
+    withEdit[largest] = (editedTree, editedSource)
+    var editedFileTime = 0.0
+    let (_, keyedEditTime) = try time {
+      let fresh = SyntaxCAS(store: keyed)
+      for (index, (tree, source)) in withEdit.enumerated() {
+        if index == largest {
+          (_, editedFileTime) = try time { try fresh.store(tree, source: source) }
+        } else {
+          _ = try fresh.store(tree, source: source)
+        }
+      }
+    }
+
     print(
       """
 
@@ -119,6 +149,15 @@ final class SyntaxCASBenchmark: XCTestCase {
       | Load every tree from disk, validated | \(ms(loadTime)) |
       | Rename one identifier in the largest file (\(mib(sources[largest].utf8.count))) and store it | \(ms(editStoreTime)), \(editObjects) new objects |
       | Re-parse that file instead | \(ms(reparseTime)) |
+
+      With text keys: each a new SyntaxCAS over one store, freshly parsed trees
+      (parsing not included):
+
+      | Build | Time |
+      |---|---|
+      | Every file, empty cache (first build) | \(ms(keyedColdTime)) |
+      | Every file, unchanged (all in the cache) | \(ms(keyedWarmTime)) |
+      | Every file, the largest edited (one identifier renamed) | \(ms(keyedEditTime)) (the edited file: \(ms(editedFileTime))) |
 
       | Space | |
       |---|---|
