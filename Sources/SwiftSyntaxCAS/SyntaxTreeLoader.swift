@@ -217,10 +217,6 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
     verifiedSchemas.insert(ref)
   }
 
-  fileprivate func isObject(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
-    SyntaxEncoding.isObject(kind, parent: parent, insideBody: insideBody, policy: policy, isObjectKind: isObjectKind)
-  }
-
   fileprivate func node(
     ofObject ref: Ref,
     arena: RawSyntaxArena,
@@ -235,10 +231,34 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
       throw source.malformed("object has no schema", at: ref)
     }
     try checkSchema(object.ref(at: 0), of: ref)
-    var decoder = ObjectDecoder(loader: self, object: object, ref: ref, arena: arena)
-    let raw = try decoder.node(isRoot: true, parent: parent, insideBody: insideBody)
-    guard decoder.offset == object.unsafeData.count, decoder.nextRef == object.refCount else {
-      throw source.malformed("trailing bytes or refs", at: ref)
+    // The decoder isn't generic, so that it runs specialized in any client:
+    // it gets the nodes of the object's references from here, by index.
+    var childFailure: Source.Failure?
+    var decoder = ObjectDecoder(
+      data: object.unsafeData,
+      refCount: object.refCount,
+      arena: arena,
+      policy: policy,
+      isObjectKind: isObjectKind
+    ) { index, parent, insideBody in
+      do throws(Source.Failure) {
+        return try self.node(ofObject: object.ref(at: index), arena: arena, parent: parent, insideBody: insideBody)
+      } catch {
+        childFailure = error
+        return nil
+      }
+    }
+    let raw: RawSyntax
+    do throws(ObjectDecoder.Failure) {
+      raw = try decoder.node(isRoot: true, parent: parent, insideBody: insideBody)
+      guard decoder.offset == object.unsafeData.count, decoder.nextRef == object.refCount else {
+        throw .malformed("trailing bytes or refs")
+      }
+    } catch {
+      switch error {
+      case .malformed(let reason): throw source.malformed(reason, at: ref)
+      case .reference: throw childFailure!
+      }
     }
     nodes[ref] = raw
     loadedObjects += 1
@@ -256,16 +276,26 @@ public final class SyntaxTreeLoader<Source: SyntaxObjectSource> {
   }
 }
 
-/// Decodes one object's data into nodes, loading the objects it refers to
-/// through the loader.
-private struct ObjectDecoder<Source: SyntaxObjectSource> {
+/// Decodes one object's data into nodes. The nodes of the objects it refers
+/// to come from `resolve`, by the reference's index.
+private struct ObjectDecoder {
   typealias Tag = SyntaxEncoding.Tag
 
-  let loader: SyntaxTreeLoader<Source>
-  let object: Source.Object
-  let ref: Source.Object.Ref
-  let arena: RawSyntaxArena
+  enum Failure: Error {
+    /// The object isn't a valid encoding.
+    case malformed(String)
+    /// Loading a referenced object failed; `resolve` recorded why.
+    case reference
+  }
+
   let data: UnsafeRawBufferPointer
+  let refCount: Int
+  let arena: RawSyntaxArena
+  let policy: SyntaxCASPolicy
+  let isObjectKind: [Bool]
+  /// The node of the reference at an index, as a child of a parent kind,
+  /// inside a body or not; `nil` if it can't be loaded.
+  let resolve: (Int, SyntaxKind?, Bool) -> RawSyntax?
   var offset = 0
   var nextRef = 1
   /// The object's data, copied into the arena once: texts are slices of it.
@@ -273,12 +303,20 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
   /// arena's size, per text.)
   let interned: UnsafePointer<UInt8>?
 
-  init(loader: SyntaxTreeLoader<Source>, object: Source.Object, ref: Source.Object.Ref, arena: RawSyntaxArena) {
-    self.loader = loader
-    self.object = object
-    self.ref = ref
+  init(
+    data: UnsafeRawBufferPointer,
+    refCount: Int,
+    arena: RawSyntaxArena,
+    policy: SyntaxCASPolicy,
+    isObjectKind: [Bool],
+    resolve: @escaping (Int, SyntaxKind?, Bool) -> RawSyntax?
+  ) {
+    self.data = data
+    self.refCount = refCount
     self.arena = arena
-    self.data = object.unsafeData
+    self.policy = policy
+    self.isObjectKind = isObjectKind
+    self.resolve = resolve
     if data.isEmpty {
       interned = nil
     } else {
@@ -288,11 +326,15 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     }
   }
 
-  func malformed(_ reason: String) -> Source.Failure {
-    loader.source.malformed(reason, at: ref)
+  func malformed(_ reason: String) -> Failure {
+    .malformed(reason)
   }
 
-  mutating func byte() throws(Source.Failure) -> UInt8 {
+  func isObject(_ kind: SyntaxKind, parent: SyntaxKind?, insideBody: Bool) -> Bool {
+    SyntaxEncoding.isObject(kind, parent: parent, insideBody: insideBody, policy: policy, isObjectKind: isObjectKind)
+  }
+
+  mutating func byte() throws(Failure) -> UInt8 {
     guard offset < data.count else {
       throw malformed("unexpected end of data")
     }
@@ -300,7 +342,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     return data[offset]
   }
 
-  mutating func varint() throws(Source.Failure) -> Int {
+  mutating func varint() throws(Failure) -> Int {
     var value = 0
     var shift = 0
     while true {
@@ -320,7 +362,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     }
   }
 
-  mutating func text() throws(Source.Failure) -> SyntaxText {
+  mutating func text() throws(Failure) -> SyntaxText {
     let count = try varint()
     guard count <= data.count - offset else {
       throw malformed("text is out of bounds")
@@ -329,7 +371,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     return count == 0 ? SyntaxText() : SyntaxText(baseAddress: interned! + offset, count: count)
   }
 
-  mutating func trivia() throws(Source.Failure) -> [RawTriviaPiece] {
+  mutating func trivia() throws(Failure) -> [RawTriviaPiece] {
     let count = try varint()
     guard count > 0, count <= data.count - offset else {
       throw malformed("trivia count \(count) is empty or out of bounds")
@@ -342,7 +384,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     return pieces
   }
 
-  mutating func triviaPiece() throws(Source.Failure) -> RawTriviaPiece {
+  mutating func triviaPiece() throws(Failure) -> RawTriviaPiece {
     switch try byte() {
     case 0: return .backslashes(try varint())
     case 1: return .blockComment(try text())
@@ -362,16 +404,18 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
     }
   }
 
-  mutating func node(isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) throws(Source.Failure) -> RawSyntax {
+  mutating func node(isRoot: Bool, parent: SyntaxKind?, insideBody: Bool) throws(Failure) -> RawSyntax {
     let tag = try byte()
     switch tag & Tag.kindMask {
     case Tag.ref where !isRoot && tag == Tag.ref:
-      guard nextRef < object.refCount else {
+      guard nextRef < refCount else {
         throw malformed("more ref slots than refs")
       }
-      let raw = try loader.node(ofObject: object.ref(at: nextRef), arena: arena, parent: parent, insideBody: insideBody)
+      guard let raw = resolve(nextRef, parent, insideBody) else {
+        throw .reference
+      }
       nextRef += 1
-      guard loader.isObject(raw.kind, parent: parent, insideBody: insideBody) else {
+      guard isObject(raw.kind, parent: parent, insideBody: insideBody) else {
         throw malformed("a \(raw.kind) is stored as an object, but the policy encodes it inline")
       }
       return raw
@@ -381,7 +425,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
       guard tokenNumber < tokenKindsByNumber.count, let kind = tokenKindsByNumber[tokenNumber] else {
         throw malformed("token kind \(tokenNumber) isn't known to this version of SwiftSyntax")
       }
-      guard isRoot || !loader.isObject(.token, parent: parent, insideBody: insideBody) else {
+      guard isRoot || !isObject(.token, parent: parent, insideBody: insideBody) else {
         throw malformed("a token is encoded inline, but the policy stores it as an object")
       }
       let text: SyntaxText
@@ -398,7 +442,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
           throw malformed("text of a \(kind) token isn't its default text, or isn't omitted")
         }
       }
-      if loader.policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
+      if policy.ignoresTrivia, tag & (Tag.hasLeadingTrivia | Tag.hasTrailingTrivia) != 0 {
         throw malformed("a token has trivia, but the policy ignores trivia")
       }
       let leading = tag & Tag.hasLeadingTrivia != 0 ? try trivia() : []
@@ -436,7 +480,7 @@ private struct ObjectDecoder<Source: SyntaxObjectSource> {
           "syntax kind \(kindNumber) isn't known to this version of SwiftSyntax, or has another layout in it"
         )
       }
-      guard isRoot || !loader.isObject(kind, parent: parent, insideBody: insideBody) else {
+      guard isRoot || !isObject(kind, parent: parent, insideBody: insideBody) else {
         throw malformed("a \(kind) is encoded inline, but the policy stores it as an object")
       }
       let count = try varint()
