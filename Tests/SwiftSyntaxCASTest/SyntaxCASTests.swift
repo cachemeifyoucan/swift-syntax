@@ -393,6 +393,33 @@ final class SyntaxCASTests: XCTestCase {
     }
   }
 
+  /// Stores objects in a CASKit store, as a ``SyntaxObjectSink``.
+  struct StoreSink: SyntaxObjectSink {
+    let store: CASStore
+    func store(data: [UInt8], refs: [ObjectRef]) throws(CASError) -> ObjectRef {
+      try store.store(data: data, refs: refs)
+    }
+  }
+
+  func testStorerStoresAsSyntaxCASDoes() throws {
+    for file in try Self.swiftFiles(in: "SwiftParser").prefix(8) {
+      let source = try String(contentsOf: file, encoding: .utf8)
+      let tree = Parser.parse(source: source)
+      for policy in [SyntaxCASPolicy.default, .declarations, .ignoringTrivia] {
+        let cas = SyntaxCAS(store: .inMemory(), policy: policy)
+        let id = try cas.store(tree, source: source)
+        let storer = SyntaxTreeStorer(sink: StoreSink(store: cas.store), policy: policy)
+        // The same objects, so the same ID.
+        XCTAssertEqual(cas.store.id(of: try storer.store(tree)), id, file.lastPathComponent)
+      }
+      // And it loads back.
+      let storer = SyntaxTreeStorer(sink: StoreSink(store: .inMemory()))
+      let ref = try storer.store(tree)
+      let loaded = try SyntaxCAS(store: storer.sink.store).load(storer.sink.store.id(of: ref))
+      XCTAssertEqual(loaded.description, source)
+    }
+  }
+
   func testTrustingLoadSkipsCanonicalChecks() throws {
     let cas = SyntaxCAS(store: .inMemory())
     let id = try cas.store(Parser.parse(source: "let x = 1\n"))

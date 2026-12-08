@@ -6,11 +6,12 @@
 # See http://swift.org/LICENSE.txt for license information
 # See http://swift.org/CONTRIBUTORS.txt for Swift project authors
 
-# Loading trees from any object store. SyntaxCAS.swift, which stores them in
+# Loading and storing trees in any object store. SyntaxCAS.swift, which stores them in
 # a swift-cas-kit store, needs the SwiftPM trait `CAS`.
 add_swift_syntax_library(SwiftSyntaxCAS
   KindTables.swift
   SyntaxTreeLoader.swift
+  SyntaxTreeStorer.swift
 )
 
 target_link_swift_syntax_libraries(SwiftSyntaxCAS PUBLIC

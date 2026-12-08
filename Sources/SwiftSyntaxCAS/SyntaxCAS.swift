@@ -186,69 +186,67 @@ public final class SyntaxCAS {
     let checkOverflow: Bool
     /// The tree's text, to key objects by their text.
     let source: SourceText?
-    /// Where the next node starts in `source`, and the kind of the token
-    /// before it.
-    var offset = 0
-    var previousTokenKind: UInt8 = 0xFF
 
+    /// The object of `raw`, which starts at `offset` in the tree's text,
+    /// after a token of kind `previousTokenKind`.
     mutating func object(
       _ raw: RawSyntax,
       isRoot: Bool = true,
       parent: SyntaxKind? = nil,
-      insideBody: Bool = false
+      insideBody: Bool = false,
+      offset: Int = 0,
+      previousTokenKind: UInt8 = 0xFF
     ) throws(CASKitError) -> ObjectRef {
       if let ref = cas.objects[raw.id] {
-        skip(raw)
         return ref
       }
-      let key = isRoot || raw.byteLength >= cas.textKeyMinimumLength ? textKey(raw) : nil
+      let key =
+        isRoot || raw.byteLength >= cas.textKeyMinimumLength
+        ? textKey(raw, offset: offset, previousTokenKind: previousTokenKind) : nil
       if let key, let ref = try cas.cachedObject(forKey: key) {
         cas.objects[raw.id] = ref
         cas.statistics.reusedObjects += 1
-        skip(raw)
         return ref
       }
-      var data: [UInt8] = []
+      var encoder = ObjectEncoder(
+        policy: cas.policy,
+        isObjectKind: cas.isObjectKind,
+        checkOverflow: checkOverflow,
+        offset: offset,
+        previousTokenKind: previousTokenKind
+      )
+      encoder.encodeObject(raw, parent: parent, insideBody: insideBody)
       var refs = [try cas.schema()]
-      try node(raw, &data, &refs, isRoot: true, parent: parent, insideBody: insideBody)
+      for child in encoder.children {
+        refs.append(
+          try object(
+            child.raw,
+            isRoot: false,
+            parent: child.parent,
+            insideBody: child.insideBody,
+            offset: child.offset,
+            previousTokenKind: child.previousTokenKind
+          )
+        )
+      }
       let ref: ObjectRef
       do {
-        ref = try cas.store.store(data: data, refs: refs)
+        ref = try cas.store.store(data: encoder.data, refs: refs)
       } catch {
         throw .cas(error)
       }
       cas.objects[raw.id] = ref
       cas.statistics.storedObjects += 1
-      cas.statistics.storedBytes += data.count
+      cas.statistics.storedBytes += encoder.data.count
       if let key {
         try cas.cacheObject(ref, forKey: key)
       }
       return ref
     }
 
-    /// Moves past `raw` without encoding it.
-    mutating func skip(_ raw: RawSyntax) {
-      offset += Int(raw.byteLength)
-      if let kind = lastTokenKind(raw) {
-        previousTokenKind = kind
-      }
-    }
-
-    func lastTokenKind(_ raw: RawSyntax) -> UInt8? {
-      if let token = raw.tokenView {
-        return token.rawKind.rawValue
-      }
-      for child in raw.layoutView!.children.reversed() {
-        if let child, let kind = lastTokenKind(child) {
-          return kind
-        }
-      }
-      return nil
-    }
-
     /// The action cache key of `raw`'s object by its source text, or `nil`
     /// without a source.
-    func textKey(_ raw: RawSyntax) -> CASID? {
+    func textKey(_ raw: RawSyntax, offset: Int, previousTokenKind: UInt8) -> CASID? {
       guard let source else { return nil }
       let text = UnsafeRawBufferPointer(rebasing: source.bytes[offset..<(offset + Int(raw.byteLength))])
       var key = cas.textKeyPrefix
@@ -256,73 +254,6 @@ public final class SyntaxCAS {
       key.append(previousTokenKind)
       key += BLAKE3.hash(text)
       return CASID(schema: .builtin, bytes: BLAKE3.hash(key))
-    }
-
-    mutating func node(
-      _ raw: RawSyntax,
-      _ data: inout [UInt8],
-      _ refs: inout [ObjectRef],
-      isRoot: Bool,
-      parent: SyntaxKind?,
-      insideBody: Bool
-    ) throws(CASKitError) {
-      if !isRoot, cas.isObject(raw.kind, parent: parent, insideBody: insideBody) {
-        data.append(Tag.ref)
-        refs.append(try object(raw, isRoot: false, parent: parent, insideBody: insideBody))
-        return
-      }
-      if let token = raw.tokenView {
-        let kind = token.rawKind
-        let text = token.rawText
-        let leading = cas.policy.ignoresTrivia ? [] : token.leadingRawTriviaPieces
-        let trailing = cas.policy.ignoresTrivia ? [] : token.trailingRawTriviaPieces
-        let diagnostic = token.tokenDiagnostic
-        let isDefaultText = kind.defaultText.map { $0 == text } ?? false
-        var tag = Tag.token
-        if token.presence == .missing { tag |= Tag.missing }
-        if diagnostic != nil { tag |= Tag.hasDiagnostic }
-        if isDefaultText { tag |= Tag.defaultText }
-        if !leading.isEmpty { tag |= Tag.hasLeadingTrivia }
-        if !trailing.isEmpty { tag |= Tag.hasTrailingTrivia }
-        data.append(tag)
-        appendVarint(tokenKindNumbers[Int(kind.rawValue)], &data)
-        if !isDefaultText { appendText(text, &data) }
-        if !leading.isEmpty { appendTrivia(leading, &data) }
-        if !trailing.isEmpty { appendTrivia(trailing, &data) }
-        if let diagnostic {
-          appendVarint(tokenDiagnosticKindNumbers[SyntaxCAS.diagnosticKindIndex[diagnostic.kind]!], &data)
-          appendVarint(Int(diagnostic.byteOffset), &data)
-        }
-        offset += Int(raw.byteLength)
-        previousTokenKind = kind.rawValue
-        return
-      }
-      let children = raw.layoutView!.children
-      data.append(Tag.layout | (checkOverflow && ownsNestingOverflow(raw) ? Tag.overflow : 0))
-      appendVarint(syntaxKindNumbers[SyntaxCAS.index(of: raw.kind)], &data)
-      appendVarint(children.count, &data)
-      // A bitmap of the slots that hold a child, then the children.
-      let bitmap = data.count
-      data.append(contentsOf: repeatElement(0, count: (children.count + 7) / 8))
-      for (slot, child) in children.enumerated() where child != nil {
-        data[bitmap + slot / 8] |= 1 << UInt8(slot % 8)
-      }
-      let childrenInsideBody = SyntaxCAS.childrenInsideBody(raw.kind, parent: parent, insideBody: insideBody)
-      for child in children {
-        if let child {
-          try node(child, &data, &refs, isRoot: false, parent: raw.kind, insideBody: childrenInsideBody)
-        }
-      }
-    }
-
-    /// Whether the parser gave up nesting at `raw` itself, rather than in one
-    /// of its children: the flag `RawSyntax.makeLayout` takes.
-    func ownsNestingOverflow(_ raw: RawSyntax) -> Bool {
-      func overflows(_ raw: RawSyntax) -> Bool {
-        Syntax(raw: raw, rawNodeArena: raw.arena).hasMaximumNestingLevelOverflow
-      }
-      guard overflows(raw) else { return false }
-      return !raw.layoutView!.children.contains { $0.map(overflows) ?? false }
     }
   }
 
@@ -731,41 +662,4 @@ public final class SyntaxCAS {
 
 extension CASObject: SyntaxObject {}
 
-private func appendVarint(_ value: Int, _ data: inout [UInt8]) {
-  var value = UInt(value)
-  while value >= 0x80 {
-    data.append(UInt8(value & 0x7F) | 0x80)
-    value >>= 7
-  }
-  data.append(UInt8(value))
-}
-
-private func appendText(_ text: SyntaxText, _ data: inout [UInt8]) {
-  appendVarint(text.count, &data)
-  if let base = text.baseAddress {
-    data.append(contentsOf: UnsafeBufferPointer(start: base, count: text.count))
-  }
-}
-
-private func appendTrivia(_ pieces: [RawTriviaPiece], _ data: inout [UInt8]) {
-  appendVarint(pieces.count, &data)
-  for piece in pieces {
-    switch piece {
-    case .backslashes(let count): data.append(0); appendVarint(count, &data)
-    case .blockComment(let text): data.append(1); appendText(text, &data)
-    case .carriageReturns(let count): data.append(2); appendVarint(count, &data)
-    case .carriageReturnLineFeeds(let count): data.append(3); appendVarint(count, &data)
-    case .docBlockComment(let text): data.append(4); appendText(text, &data)
-    case .docLineComment(let text): data.append(5); appendText(text, &data)
-    case .formfeeds(let count): data.append(6); appendVarint(count, &data)
-    case .lineComment(let text): data.append(7); appendText(text, &data)
-    case .newlines(let count): data.append(8); appendVarint(count, &data)
-    case .pounds(let count): data.append(9); appendVarint(count, &data)
-    case .spaces(let count): data.append(10); appendVarint(count, &data)
-    case .tabs(let count): data.append(11); appendVarint(count, &data)
-    case .unexpectedText(let text): data.append(12); appendText(text, &data)
-    case .verticalTabs(let count): data.append(13); appendVarint(count, &data)
-    }
-  }
-}
 #endif
