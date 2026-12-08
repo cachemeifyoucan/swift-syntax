@@ -651,6 +651,9 @@ public final class SyntaxCAS {
       if SyntaxCAS.index(of: kind) != index {
         problems.append("syntax kind \(kind) isn't at its tag in allSyntaxKinds")
       }
+      if syntaxKindNames[index] != "\(kind)" {
+        problems.append("syntax kind \(kind) is named \(syntaxKindNames[index]) in syntaxKindNames")
+      }
     }
     for (index, kind) in allTokenKinds.enumerated() {
       let number = tokenKindNumbers[index]

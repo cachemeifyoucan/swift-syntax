@@ -122,6 +122,10 @@ def listing(names):
     return "[\n" + "\n".join(f"  .{name}," for name in names) + "\n]"
 
 
+def names_literal(names):
+    return "[\n" + "\n".join(f'  "{name}",' for name in names) + "\n]"
+
+
 def numbers_literal(numbers):
     return "[" + ", ".join(str(n) for n in numbers) + "]"
 
@@ -136,6 +140,10 @@ output = f"""//===--------------------------------------------------------------
 
 /// Every `SyntaxKind`, in declaration order: an enum's tag is its position here.
 let allSyntaxKinds: [SyntaxKind] = {listing(syntax_kinds)}
+
+/// The name of each kind of `allSyntaxKinds`, as schemas spell it (without
+/// reflection, which `"\\(kind)"` uses).
+let syntaxKindNames: [String] = {names_literal(syntax_kinds)}
 
 /// The stable number of each kind of `allSyntaxKinds`, from KindNumbers.txt.
 let syntaxKindNumbers: [Int] = {numbers_literal(syntax_numbers)}

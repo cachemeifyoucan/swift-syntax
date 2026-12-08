@@ -80,7 +80,7 @@ public struct SyntaxCASPolicy: Sendable, Hashable {
   public var schema: [UInt8] {
     let text = """
       swiftsyntax.cas.v3
-      object-kinds \(objectKinds.map { "\($0)" }.sorted().joined(separator: ","))
+      object-kinds \(objectKinds.map { syntaxKindNames[SyntaxEncoding.index(of: $0)] }.sorted().joined(separator: ","))
       trivia \(ignoresTrivia ? "ignored" : "included")
       bodies \(bodiesAreObjects ? "objects" : "inline")
       objects-in-bodies \(objectsInBodies ? "yes" : "no")
@@ -619,7 +619,7 @@ enum SyntaxEncoding {
 
   /// Each kind by its name in a schema.
   static let syntaxKindsByName: [String: SyntaxKind] = Dictionary(
-    uniqueKeysWithValues: allSyntaxKinds.map { ("\($0)", $0) }
+    uniqueKeysWithValues: zip(syntaxKindNames, allSyntaxKinds).map { ($0, $1) }
   )
 
   static let diagnosticKindIndex: [TokenDiagnostic.Kind: Int] = Dictionary(
